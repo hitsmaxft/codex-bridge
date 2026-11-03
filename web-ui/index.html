@@ -917,10 +917,15 @@
           </div>
           <div class="file-preview-actions">
             <button id="filePreviewMode" type="button" hidden></button>
+            <button id="filePreviewShare" type="button" data-i18n="shareFile" hidden>Share</button>
             <button id="filePreviewDownload" type="button" data-i18n="download">Download</button>
             <button id="filePreviewClose" type="button" data-i18n="close">Close</button>
           </div>
         </header>
+        <div class="file-preview-transfer" id="filePreviewTransfer" hidden>
+          <progress id="filePreviewProgress" max="100" value="0"></progress>
+          <span id="filePreviewProgressText"></span>
+        </div>
         <div class="file-preview-body" id="filePreviewBody"></div>
       </section>
     </div>

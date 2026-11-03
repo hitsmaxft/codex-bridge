@@ -13,10 +13,6 @@ export function createAuthenticationGate(probe) {
           .then(() => {
             authenticated = true;
           })
-          .catch((error) => {
-            failure = error;
-            throw error;
-          })
           .finally(() => {
             pending = null;
           });

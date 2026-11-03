@@ -10,8 +10,8 @@
     <link rel="icon" type="image/x-icon" href="/favicon.ico?v=f4d2cd6622e1" />
     <link rel="icon" type="image/png" sizes="512x512" href="/app-icon.png?v=6f9077d5595d" />
     <link rel="apple-touch-icon" href="/app-icon.png?v=6f9077d5595d" />
-    <script type="module" crossorigin src="/assets/app.js?v=ac893227855c"></script>
-    <link rel="stylesheet" crossorigin href="/assets/app.css?v=817c59546e82">
+    <script type="module" crossorigin src="/assets/app.js?v=4cd00e0be65e"></script>
+    <link rel="stylesheet" crossorigin href="/assets/app.css?v=aac53d20a5ce">
   </head>
   <body>
     <div class="app">
@@ -919,10 +919,15 @@
           </div>
           <div class="file-preview-actions">
             <button id="filePreviewMode" type="button" hidden></button>
+            <button id="filePreviewShare" type="button" data-i18n="shareFile" hidden>Share</button>
             <button id="filePreviewDownload" type="button" data-i18n="download">Download</button>
             <button id="filePreviewClose" type="button" data-i18n="close">Close</button>
           </div>
         </header>
+        <div class="file-preview-transfer" id="filePreviewTransfer" hidden>
+          <progress id="filePreviewProgress" max="100" value="0"></progress>
+          <span id="filePreviewProgressText"></span>
+        </div>
         <div class="file-preview-body" id="filePreviewBody"></div>
       </section>
     </div>

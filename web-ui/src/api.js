@@ -10,7 +10,6 @@ let demoClient;
 let eventSocket;
 let eventRetryTimer;
 let eventRetryDelay = 500;
-let eventStreamUnavailable = false;
 const eventListeners = new Set();
 const eventSequence = createEventSequenceTracker();
 const performanceBuckets = new Map();
@@ -272,7 +271,8 @@ async function connectEventStream() {
   try {
     await authenticate();
   } catch {
-    eventStreamUnavailable = true;
+    eventRetryTimer = setTimeout(connectEventStream, eventRetryDelay);
+    eventRetryDelay = Math.min(eventRetryDelay * 2, 10_000);
     return;
   }
   if (
@@ -284,7 +284,6 @@ async function connectEventStream() {
   eventSocket = new WebSocket(`${protocol}//${window.location.host}/api/events`);
   eventSocket.onopen = () => {
     eventRetryDelay = 500;
-    eventStreamUnavailable = false;
   };
   eventSocket.onmessage = (message) => {
     if (trafficMonitor.enabled && typeof message.data === "string")
@@ -293,9 +292,6 @@ async function connectEventStream() {
       const event = JSON.parse(message.data);
       const observation = eventSequence.observe(event);
       if (!observation.accept) return;
-      if (event.type === "bridge_app_server_connection" && event.status === "unavailable") {
-        eventStreamUnavailable = true;
-      }
       emitEvent(event);
       if (observation.gap) emitEvent(observation.gap);
     } catch {
@@ -305,10 +301,8 @@ async function connectEventStream() {
   eventSocket.onclose = () => {
     eventSocket = null;
     emitEvent({ type: "bridge_event_stream", status: "disconnected" });
-    if (!eventStreamUnavailable) {
-      eventRetryTimer = setTimeout(connectEventStream, eventRetryDelay);
-      eventRetryDelay = Math.min(eventRetryDelay * 2, 10_000);
-    }
+    eventRetryTimer = setTimeout(connectEventStream, eventRetryDelay);
+    eventRetryDelay = Math.min(eventRetryDelay * 2, 10_000);
   };
   eventSocket.onerror = () => eventSocket?.close();
 }

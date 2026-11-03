@@ -258,6 +258,20 @@ test("async clarification answers steer only into their originating turn", () =>
   assert.equal(asyncQuestionReplyMode("turn-a", "turn-b"), "changed");
   assert.equal(asyncQuestionReplyMode("turn-a", null), "new_turn");
 });
+
+test("async clarification replies render as question and answer content", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  assert.match(source, /if \(item\.kind === "async_question_reply"\)/);
+  assert.match(source, /question\.textContent = reply\.question \|\| ""/);
+  assert.match(source, /answer\.textContent = reply\.answer \|\| ""/);
+});
+
+test("project changes refresh the sidebar through Bridge events", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  assert.match(source, /event\?\.type === "bridge_projects_changed"/);
+  assert.match(source, /scheduleProjectRefresh\(\)/);
+  assert.match(source, /loadProjects\(\{ restoreSession: false \}\)/);
+});
 import { isLocalImagePath, localFilePath, localFileReference } from "../src/markdown.js";
 import { memoryCitationModel } from "../src/memory-citations.js";
 import {
@@ -3593,6 +3607,28 @@ test("authentication gate serializes concurrent startup requests", async () => {
   await Promise.all([first, second]);
   await gate.wait();
   assert.equal(probes, 1);
+});
+
+test("a transient auth failure can recover and event stream reconnects after upstream outage", async () => {
+  let probes = 0;
+  const gate = createAuthenticationGate(async () => {
+    if (++probes === 1) throw new Error("bridge restarting");
+  });
+  await assert.rejects(gate.wait(), /bridge restarting/);
+  await gate.wait();
+  assert.equal(probes, 2);
+  gate.block(new Error("session expired"));
+  await assert.rejects(gate.wait(), /session expired/);
+  assert.equal(probes, 2);
+
+  const api = await readFile(new URL("../src/api.js", import.meta.url), "utf8");
+  const onClose = api.slice(
+    api.indexOf("eventSocket.onclose ="),
+    api.indexOf("eventSocket.onerror ="),
+  );
+  assert.match(onClose, /emitEvent\(\{ type: "bridge_event_stream", status: "disconnected" \}\)/);
+  assert.match(onClose, /eventRetryTimer = setTimeout\(connectEventStream, eventRetryDelay\)/);
+  assert.doesNotMatch(onClose, /eventStreamUnavailable/);
 });
 
 test("demo session rename updates subsequent thread reads", async () => {
