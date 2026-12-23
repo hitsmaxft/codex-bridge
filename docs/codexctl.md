@@ -47,7 +47,10 @@ focus.
 | `current`             | Show the selected task, or the newest readable rollout | Implemented          |
 | `status`              | Show daemon, protocol, and rollout-store status        | Implemented          |
 | `show`                | Read user and assistant messages                       | Implemented          |
+| `usage`               | Read a session's token totals and time-window details  | Implemented          |
 | `relocate`            | Change an existing session's working directory         | Implemented          |
+| `thread goal` | Read or update a session goal | Implemented |
+| `thread model` | Read or update a session model and reasoning effort | Implemented |
 | `thread rename`       | Rename an existing session                              | Implemented          |
 | `send`                | Submit a turn and automatically start it when the session is idle | Implemented |
 | `steer`               | Add guidance to the active turn through app-server     | Implemented          |
@@ -80,6 +83,7 @@ codexctl ls --include-archived --json
 codexctl projects
 codexctl project create /path/to/project --name "My project"
 codexctl new --project /path/to/project
+codexctl new --project /path/to/project --prompt "Review the latest changes"
 codexctl new --project /path/to/project --worktree
 codexctl new --chat
 
@@ -87,6 +91,14 @@ codexctl show
 codexctl show --last 20
 codexctl show <THREAD_ID> --json
 codexctl --thread <THREAD_ID> show --last 50
+codexctl --thread <THREAD_ID> usage
+codexctl --thread <THREAD_ID> usage --from 2026-11-15T00:00:00+08:00 --to 2026-11-16T00:00:00+08:00 --json
+codexctl --thread <THREAD_ID> usage --offset 100 --limit 100 --json
+codexctl unified open --json
+codexctl unified status --json
+codexctl unified inbox --thread <COORDINATOR_THREAD_ID> --json
+codexctl unified notify --thread <COORDINATOR_THREAD_ID> --reason result --message "A useful update"
+codexctl unified reply --thread <COORDINATOR_THREAD_ID> --update-id <TELEGRAM_UPDATE_ID> --message "Reply text"
 codexctl --thread <THREAD_ID> thread rename "Keyboard design"
 ```
 
@@ -95,6 +107,24 @@ taking writer ownership. Message reads keep only user and assistant messages, to
 that is still being appended, and return the session's current working directory. The task list also
 tries `git branch --show-current` in that directory; JSON uses `null` if the directory is gone, is
 not a Git repository, or is on a detached HEAD.
+
+`usage` reads one session's current cumulative token totals and timestamped usage records. The
+optional `--from` boundary is inclusive and `--to` is exclusive; both accept RFC 3339 timestamps.
+Records appear newest first, with `--offset` and `--limit` for paging. JSON includes the selected
+range's totals and model/effort breakdown. `current_counter_scope` and
+`current_counter_epoch` identify the counter to use when comparing snapshots; compare only
+snapshots with the same epoch. It requires an explicit `--thread` target.
+
+The optional `unified` preview opens one coordinator chat, shows active sessions, and exposes its
+notification inbox, queued messages, and a private task index for organizing related sessions.
+`unified open --workdir DIRECTORY` selects an existing
+absolute work directory before the chat is first created; otherwise it uses a private directory
+under the user's config directory. `unified disable` and `unified enable` pause or resume notices.
+When a private Telegram Bot configuration is present, the coordinator can receive text from its
+authorized private chat and return the corresponding turn's final reply.
+The coordinator can also call `unified reply` to answer a Telegram message while a turn is still
+running; `--update-id` ties the reply to that incoming message. Omit it for a deliberate direct
+message to the same private chat.
 
 `project create` registers a directory that already exists. It does not create a filesystem
 directory or start a session. `new` starts an empty session and selects it as the daemon's current
@@ -125,12 +155,26 @@ Override the read store for an isolated or offline inspection by starting the da
 codexctl --thread <THREAD_ID> send "Continue checking the failing test"
 codexctl --thread <THREAD_ID> send "Return structured output" --json
 
-codexctl --thread <THREAD_ID> steer "Keep the public API backward compatible"
+codexctl --thread <THREAD_ID> send --priority low "Background update for later"
+codexctl --thread <THREAD_ID> steer --priority urgent "Keep the public API backward compatible"
 codexctl --thread <THREAD_ID> interrupt --json
 ```
 
-`send` automatically continues delivery after the current run finishes. A `queued` receipt means
-the message is waiting; `accepted` means its turn started. Use `--json` for the submission status.
+`send` reports whether the message is waiting in the queue or was submitted as a new turn. It
+also reports the current turn's running or idle state and elapsed time when the start time is
+available. A queued message does not enter the running turn; the bridge attempts to start it as a
+new turn afterward. Use `steer` to deliver guidance to the active turn.
+
+`--priority low|normal|urgent` adds a hint for the recipient. Normal is the default.
+Low asks the recipient to review later, normal at a natural pause, and urgent promptly.
+The sender chooses delivery independently. Low-priority `steer` still arrives immediately,
+and urgent `send` still waits for the running turn to finish.
+
+If a `send` is
+already queued, withdraw it before sending the same text with `steer` to avoid duplicates. The
+queued receipt reports how many waiting messages precede this submission, excluding the
+running turn. In `--json`, `queue_ahead: 0` means first in line. An unavailable position
+is reported as unknown.
 
 `steer` and `interrupt` connect to the configured app-server WebSocket-over-Unix-socket endpoint.
 The daemon initializes that connection, obtains the active turn from the rollout, and sends the
@@ -188,3 +232,22 @@ Common explicit failures include:
 - `not_implemented`: the command is present in the protocol but has no backend yet.
 
 For wire-level inspection and isolated test procedures, see [../DEBUGGING.md](../DEBUGGING.md).
+
+
+### Session goal and model
+
+```sh
+codexctl thread goal --thread <THREAD_ID> --json
+codexctl thread goal --thread <THREAD_ID> --objective "Finish the remaining checks" --status active
+codexctl thread goal --thread <THREAD_ID> --status paused
+codexctl thread model --thread <THREAD_ID> --json
+codexctl thread model --thread <THREAD_ID> --model <MODEL_SLUG> --effort high
+codexctl thread model --thread <THREAD_ID> --effort medium
+```
+
+Updates accept either option independently. For model updates, the omitted
+value comes from thread activity. If activity does not report it, supply both
+options. Model reads report the settings observed in activity, which can lag
+an update until the next turn.
+
+Messages sent with `send`, `steer` or `new --prompt` carry the sending session ID. Inside Codex the CLI reads it automatically. From a regular terminal supply `--source-thread SOURCE_ID` before sending, for example `codexctl --source-thread SOURCE_ID --thread TARGET_ID send "Ready for review"`. Select **From** in the recipient’s conversation to open the source.

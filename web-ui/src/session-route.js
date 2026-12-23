@@ -31,3 +31,11 @@ export function rememberSessionId(storage, sessionId) {
     // Session restoration is best effort when browser storage is unavailable.
   }
 }
+
+export function forgetSessionId(storage, sessionId) {
+  try {
+    if (storedSessionId(storage) === sessionId) storage.removeItem(LAST_SESSION_STORAGE_KEY);
+  } catch {
+    // Session restoration is best effort when browser storage is unavailable.
+  }
+}

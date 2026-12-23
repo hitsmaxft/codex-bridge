@@ -18,3 +18,13 @@ export function createToolGroupClock(limit = 64) {
     },
   };
 }
+
+export function formatToolAge(completed, now, language) {
+  if (!Number.isFinite(completed) || completed <= 0) return "";
+  const minutes = Math.floor((now - completed) / 60_000);
+  if (minutes < 1) return language === "zh" ? "刚刚" : "just now";
+  const hours = minutes >= 60;
+  const count = hours ? Math.floor(minutes / 60) : minutes;
+  if (language === "zh") return count + (hours ? " 小时前" : " 分钟前");
+  return count + (hours ? " hr" : " min") + (count === 1 ? "" : "s") + " ago";
+}

@@ -7,6 +7,7 @@ start_suppressed=false
 runtime_mode=standalone
 runtime_mode_explicit=false
 enable_whisper=false
+enable_whiskey=false
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --web-ui) enable_web_ui=true ;;
@@ -14,8 +15,9 @@ while [ "$#" -gt 0 ]; do
     --standalone) runtime_mode=standalone; runtime_mode_explicit=true ;;
     --desktop) runtime_mode=desktop; runtime_mode_explicit=true ;;
     --whisper) enable_whisper=true ;;
+    --whiskey) enable_whiskey=true ;;
     -h|--help)
-      echo "Usage: scripts/install-macos.sh [--standalone|--desktop] [--web-ui] [--whisper] [--no-start]"
+      echo "Usage: scripts/install-macos.sh [--standalone|--desktop] [--web-ui] [--whisper] [--whiskey] [--no-start]"
       exit 0
       ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -76,6 +78,14 @@ if [ -f "$config_path" ] && awk '
 ' "$config_path"; then
   enable_whisper=true
 fi
+if [ -f "$config_path" ] && awk '
+  /^\[services\.whiskey\][[:space:]]*([#].*)?$/ { section = 1; next }
+  /^\[/ { section = 0 }
+  section && /^[[:space:]]*enabled[[:space:]]*=[[:space:]]*true([[:space:]]*(#.*)?)?$/ { found = 1 }
+  END { exit !found }
+' "$config_path"; then
+  enable_whiskey=true
+fi
 
 if [ "$runtime_mode" = desktop ]; then
   codex_bin=$desktop_codex
@@ -118,7 +128,10 @@ chmod 700 "$config_dir" "$runtime_dir" "$state_dir"
 
 npm --prefix "$repo_root/web-ui" ci
 npm --prefix "$repo_root/web-ui" run build
-if [ "$enable_whisper" = true ]; then
+if [ "$enable_whiskey" = true ]; then
+  CARGO_TARGET_DIR="$repo_root/target" CARGO_INCREMENTAL=0 \
+    cargo install --locked --force --features whiskey --path "$repo_root/crates/codex-bridge"
+elif [ "$enable_whisper" = true ]; then
   CARGO_TARGET_DIR="$repo_root/target" CARGO_INCREMENTAL=0 \
     cargo install --locked --force --features whisper --path "$repo_root/crates/codex-bridge"
 else
@@ -273,6 +286,11 @@ if [ -f "$daemon_plist" ]; then
     plutil -remove ProgramArguments.0 "$daemon_plist"
     plutil -insert ProgramArguments.0 -string "$cargo_bin_dir/codex-bridge" "$daemon_plist"
   fi
+  if plutil -extract ExitTimeOut raw -o - "$daemon_plist" >/dev/null 2>&1; then
+    plutil -replace ExitTimeOut -integer 30 "$daemon_plist"
+  else
+    plutil -insert ExitTimeOut -integer 30 "$daemon_plist"
+  fi
 else
   cat >"$daemon_plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -283,6 +301,7 @@ else
     <string>$cargo_bin_dir/codex-bridge</string><string>--config</string><string>$config_path</string>
   </array>
   <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+  <key>ExitTimeOut</key><integer>30</integer>
   <key>StandardOutPath</key><string>$state_dir/bridge.log</string>
   <key>StandardErrorPath</key><string>$state_dir/bridge.log</string>
 </dict></plist>

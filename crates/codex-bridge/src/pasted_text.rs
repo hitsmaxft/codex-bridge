@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, FileExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -29,7 +29,7 @@ fn valid_id(id: &str) -> bool {
         })
 }
 
-fn valid_upload_id(id: &str) -> bool {
+pub(crate) fn valid_upload_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -68,47 +68,245 @@ fn upload_path(codex_home: &Path, id: &str, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+pub(crate) fn image_home(home: &Path) -> PathBuf {
+    home.join("tmp").join("bridge-images")
+}
+
+pub(crate) fn image_path(home: &Path, id: &str) -> Result<PathBuf> {
+    let root = image_home(home);
+    let (name, size) = upload_receipt(&root, id)?.context("missing image receipt")?;
+    let path = upload_path(&root, id, &name)?;
+    if size == 0 || size > MAX_UPLOADED_FILE_BYTES as u64
+        || !fs::symlink_metadata(path.parent().unwrap())?.is_dir()
+    {
+        bail!("invalid image receipt");
+    }
+    let reader = image::ImageReader::open(&path)?.with_guessed_format()?;
+    use image::ImageFormat::{Gif, Jpeg, Png, WebP};
+    if !matches!(reader.format(), Some(Gif | Jpeg | Png | WebP)) {
+        bail!("unsupported image format");
+    }
+    let (width, height) = reader.into_dimensions()?;
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 40_000_000 {
+        bail!("invalid image dimensions");
+    }
+    Ok(path)
+}
+
+fn random_upload_id() -> Result<String> {
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random)?;
+    let mut id = String::with_capacity(32);
+    for byte in random {
+        write!(&mut id, "{byte:02x}")?;
+    }
+    Ok(id)
+}
+
+pub(crate) fn upload_receipt(home: &Path, id: &str) -> Result<Option<(String, u64)>> {
+    if !valid_upload_id(id) {
+        bail!("invalid upload id");
+    }
+    let directory = home.join("attachments").join(format!("bridge-upload-{id}"));
+    let mut entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let entry = entries.next().context("missing attachment")??;
+    if !entry.file_type()?.is_file() || entries.next().is_some() {
+        bail!("invalid attachment directory");
+    }
+    Ok(Some((
+        entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("invalid filename"))?,
+        entry.metadata()?.len(),
+    )))
+}
+
 pub(crate) fn store_upload(
     codex_home: &Path,
     name: &str,
     bytes: &[u8],
+    requested_id: Option<String>,
 ) -> Result<(String, String)> {
     if bytes.is_empty() || bytes.len() > MAX_UPLOADED_FILE_BYTES {
-        bail!("uploaded file must be between 1 byte and 32 MiB");
+        bail!("invalid upload size");
     }
+    let id = match requested_id {
+        Some(id) if valid_upload_id(&id) => id,
+        Some(_) => bail!("invalid upload id"),
+        None => random_upload_id()?,
+    };
     let name = safe_filename(name);
     let root = codex_home.join("attachments");
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&root)?;
-    for _ in 0..4 {
-        let mut random = [0u8; 16];
-        getrandom::fill(&mut random)?;
-        let mut id = String::with_capacity(32);
-        for byte in random {
-            write!(&mut id, "{byte:02x}")?;
-        }
-        let directory = root.join(format!("bridge-upload-{id}"));
-        match DirBuilder::new().mode(0o700).create(&directory) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error).context("failed to create upload directory"),
-        }
-        let path = directory.join(&name);
-        let result = OpenOptions::new()
+    let stage = root.join(format!(".upload-{}", random_upload_id()?));
+    DirBuilder::new().mode(0o700).create(&stage)?;
+    let directory = root.join(format!("bridge-upload-{id}"));
+    let commit = || -> Result<()> {
+        OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&path)
-            .and_then(|mut file| file.write_all(bytes));
-        if let Err(error) = result {
-            let _ = fs::remove_dir_all(&directory);
-            return Err(error).context("failed to write uploaded attachment");
+            .open(stage.join(&name))?
+            .write_all(bytes)?;
+        // Readers see either no directory or a complete attachment. Concurrent
+        // retries cannot replace a populated directory on Unix.
+        match fs::rename(&stage, &directory) {
+            Ok(()) => Ok(()),
+            Err(_) if directory.exists() => {
+                let existing = upload_path(codex_home, &id, &name).context("upload id conflict")?;
+                if fs::read(existing)? != bytes {
+                    bail!("upload id conflict");
+                }
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
         }
-        return Ok((id, name));
+    };
+    let result = commit();
+    let _ = fs::remove_dir_all(stage);
+    result?;
+    Ok((id, name))
+}
+
+pub(crate) const UPLOAD_CHUNK_BYTES: usize = 512 * 1024;
+
+// The staging directory is private. Its single writer lock also serializes duplicate
+// requests during reconnects and protects unfinished uploads from concurrent cleanup.
+pub(crate) fn upload_chunk(
+    home: &Path,
+    id: &str,
+    name: &str,
+    total: usize,
+    chunk: Option<(usize, &[u8])>,
+) -> Result<(String, usize)> {
+    let step = UPLOAD_CHUNK_BYTES;
+    if !valid_upload_id(id) || !(1..=MAX_UPLOADED_FILE_BYTES).contains(&total) {
+        bail!("invalid chunk");
     }
-    bail!("could not allocate a unique upload directory")
+    if let Some((offset, bytes)) = chunk {
+        if offset >= total || offset % step != 0 || bytes.len() != step.min(total - offset) {
+            bail!("invalid chunk");
+        }
+    }
+
+    let name = safe_filename(name);
+    let root = home.join("attachments");
+    let staging = root.join(".partial");
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&staging)?;
+    let lock = fs::File::open(&staging)?;
+    lock.lock()?;
+    if let Some((stored_name, size)) = upload_receipt(home, id)? {
+        if stored_name != name || size != total as u64 {
+            bail!("upload id conflict");
+        }
+        if let Some((offset, bytes)) = chunk {
+            let file = fs::File::open(upload_path(home, id, &name)?)?;
+            verify_chunk_prefix(&file, offset, bytes)?;
+        }
+        return Ok((name, total));
+    }
+
+    let transaction = staging.join(id);
+    let payload = transaction.join(total.to_string());
+    let path = payload.join(&name);
+    if !transaction.exists() {
+        if chunk.is_none() {
+            return Ok((name, 0));
+        }
+        if !matches!(chunk, Some((0, _))) {
+            bail!("upload offset mismatch");
+        }
+        prune_partial_uploads(&staging)?;
+    }
+    // Bind the ID to one size and filename, including after a daemon restart.
+    if transaction.exists() && !payload.exists() && fs::read_dir(&transaction)?.next().is_some() {
+        bail!("upload id conflict");
+    }
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&payload)?;
+    if !path.exists() && fs::read_dir(&payload)?.next().is_some() {
+        bail!("upload id conflict");
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)?;
+    let length = usize::try_from(file.metadata()?.len())?;
+    if length > total {
+        bail!("upload id conflict");
+    }
+    let Some((offset, bytes)) = chunk else {
+        // A crash can leave an incomplete write or a final chunk awaiting publication.
+        return Ok((name, length.min(total - 1) / step * step));
+    };
+    if offset > length {
+        bail!("upload offset mismatch");
+    }
+    let present = bytes.len().min(length - offset);
+    verify_chunk_prefix(&file, offset, &bytes[..present])?;
+    file.write_all_at(&bytes[present..], (offset + present) as u64)?;
+    file.sync_data()?;
+    let received = length.max(offset + bytes.len());
+    if received == total {
+        fs::rename(&payload, root.join(format!("bridge-upload-{id}")))?;
+        let _ = fs::remove_dir(transaction);
+    } else {
+        fs::File::open(&transaction)?.set_modified(std::time::SystemTime::now())?;
+    }
+    Ok((
+        name,
+        if received == total {
+            total
+        } else {
+            received / step * step
+        },
+    ))
+}
+
+fn verify_chunk_prefix(file: &fs::File, offset: usize, bytes: &[u8]) -> Result<()> {
+    if !bytes.is_empty() {
+        let mut prior = vec![0; bytes.len()];
+        file.read_exact_at(&mut prior, offset as u64)?;
+        if prior != bytes {
+            bail!("upload id conflict");
+        }
+    }
+    Ok(())
+}
+
+fn prune_partial_uploads(staging: &Path) -> Result<()> {
+    for entry in fs::read_dir(staging)? {
+        let entry = entry?;
+        if valid_upload_id(&entry.file_name().to_string_lossy())
+            && entry.file_type()?.is_dir()
+            && entry
+                .metadata()?
+                .modified()?
+                .elapsed()
+                .unwrap_or_default()
+                .as_secs()
+                > 7 * 86400
+        {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn materialize(
@@ -308,11 +506,57 @@ mod tests {
     }
 
     #[test]
+    fn chunks_resume_replay_and_publish_only_complete_files() {
+        let root = std::env::temp_dir().join(random_upload_id().unwrap());
+        let id = random_upload_id().unwrap();
+        let step = UPLOAD_CHUNK_BYTES;
+        let total = step * 2 + 3;
+        let first = vec![0x42; step];
+        let second = vec![0xa5; step];
+        let send = |chunk| upload_chunk(&root, &id, "rom.zip", total, chunk).map(|(_, n)| n);
+        assert_eq!(send(None).unwrap(), 0);
+        assert!(send(Some((step, &second))).is_err());
+        assert!(send(Some((0, &first[..10]))).is_err());
+        assert_eq!(send(Some((0, &first))).unwrap(), step);
+        assert_eq!(send(None).unwrap(), step);
+        assert_eq!(send(Some((0, &first))).unwrap(), step);
+        assert!(send(Some((0, &second))).is_err());
+        assert!(upload_chunk(&root, &id, "other", total, None).is_err());
+        assert!(upload_chunk(&root, &id, "rom.zip", total - 1, None).is_err());
+        assert!(upload_receipt(&root, &id).unwrap().is_none());
+        // Simulate process death part way through an unacknowledged write.
+        let part = root
+            .join("attachments/.partial")
+            .join(&id)
+            .join(total.to_string())
+            .join("rom.zip");
+        OpenOptions::new()
+            .append(true)
+            .open(part)
+            .unwrap()
+            .write_all(&second[..17])
+            .unwrap();
+        assert_eq!(send(None).unwrap(), step);
+        assert_eq!(send(Some((step, &second))).unwrap(), 2 * step);
+        assert_eq!(send(Some((2 * step, b"end"))).unwrap(), total);
+        assert_eq!(send(None).unwrap(), total);
+        assert_eq!(send(Some((2 * step, b"end"))).unwrap(), total);
+        assert!(send(Some((2 * step, b"bad"))).is_err());
+        let path = upload_path(&root, &id, "rom.zip").unwrap();
+        assert_eq!(
+            fs::read(path).unwrap(),
+            [first.as_slice(), &second, b"end"].concat()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn binary_uploads_keep_bytes_and_are_authorized_only_inside_private_store() {
         let root = std::env::temp_dir().join(format!("codex-bridge-binary-{}", std::process::id()));
         let bin = [0u8, 255, 0, 42];
-        let (bin_id, bin_name) = store_upload(&root, "firmware.bin", &bin).unwrap();
-        let (zip_id, zip_name) = store_upload(&root, "design.zip", b"PK\x03\x04\0payload").unwrap();
+        let (bin_id, bin_name) = store_upload(&root, "firmware.bin", &bin, None).unwrap();
+        let (zip_id, zip_name) =
+            store_upload(&root, "design.zip", b"PK\x03\x04\0payload", None).unwrap();
         let attachments = [
             ComposerAttachment::File {
                 id: bin_id,

@@ -25,7 +25,7 @@ addEventListener("load", () => {
     clearInterval(timer);
     document.getElementById("goalHideBtn")?.click();
     if (scene === "steer-stack") {
-      document.querySelector(".turn-prompt-stack:last-of-type")?.scrollIntoView({ block: "center" });
+      document.getElementById("sendModeToggle")?.click();
     } else if (scene === "tools") {
       document.querySelector(".tool-toggle")?.click();
     } else if (scene === "commands") {
@@ -37,7 +37,7 @@ addEventListener("load", () => {
 
 const scenes = [
   ["overview", "Conversation and goal"],
-  ["steer-stack", "Steer cards and token usage"],
+  ["steer-stack", "Steer, Queue and Draft modes"],
   ["tools", "Tools and session statistics"],
   ["commands", "Slash commands and skills"],
 ];

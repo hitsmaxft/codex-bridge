@@ -5,13 +5,15 @@ enable_web_ui=false
 start_services=true
 start_suppressed=false
 enable_whisper=false
+enable_whiskey=false
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --web-ui) enable_web_ui=true ;;
     --no-start) start_services=false ;;
     --whisper) enable_whisper=true ;;
+    --whiskey) enable_whiskey=true ;;
     -h|--help)
-      echo "Usage: scripts/install-linux.sh [--web-ui] [--whisper] [--no-start]"
+      echo "Usage: scripts/install-linux.sh [--web-ui] [--whisper] [--whiskey] [--no-start]"
       exit 0
       ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -41,6 +43,14 @@ if [ -f "$config_path" ] && awk '
 ' "$config_path"; then
   enable_whisper=true
 fi
+if [ -f "$config_path" ] && awk '
+  /^\[services\.whiskey\][[:space:]]*([#].*)?$/ { section = 1; next }
+  /^\[/ { section = 0 }
+  section && /^[[:space:]]*enabled[[:space:]]*=[[:space:]]*true([[:space:]]*(#.*)?)?$/ { found = 1 }
+  END { exit !found }
+' "$config_path"; then
+  enable_whiskey=true
+fi
 
 if [ -z "$codex_bin" ]; then
   echo "standalone codex executable was not found on PATH" >&2
@@ -62,7 +72,10 @@ chmod 700 "$config_dir" "$private_dir"
 
 npm --prefix "$repo_root/web-ui" ci
 npm --prefix "$repo_root/web-ui" run build
-if [ "$enable_whisper" = true ]; then
+if [ "$enable_whiskey" = true ]; then
+  CARGO_TARGET_DIR="$repo_root/target" CARGO_INCREMENTAL=0 \
+    cargo install --locked --force --features whiskey --path "$repo_root/crates/codex-bridge"
+elif [ "$enable_whisper" = true ]; then
   CARGO_TARGET_DIR="$repo_root/target" CARGO_INCREMENTAL=0 \
     cargo install --locked --force --features whisper --path "$repo_root/crates/codex-bridge"
 else

@@ -40,7 +40,9 @@ struct DemoState {
     file_len: u64,
     model: String,
     effort: String,
+    pin_layout: Value,
     pinned_thread: Option<String>,
+    approvals: HashMap<String, String>,
     renamed_threads: HashMap<String, String>,
     worktree_job_polled: bool,
     app_server_restart_count: u64,
@@ -65,7 +67,9 @@ impl DemoState {
             file_len: 48_320,
             model: "gpt-5.6-sol".to_owned(),
             effort: "medium".to_owned(),
+            pin_layout: json!({}),
             pinned_thread: Some(PRIMARY_THREAD.to_owned()),
+            approvals: HashMap::new(),
             renamed_threads: HashMap::new(),
             worktree_job_polled: false,
             app_server_restart_count: 0,
@@ -432,6 +436,7 @@ impl DemoState {
 
     fn pending_messages(&mut self) -> Value {
         for pending in &mut self.pending {
+            if pending.action == "draft" { continue; }
             pending.polls += 1;
             if pending.polls == 1 {
                 pending.status = if pending.action == "steer" {
@@ -915,19 +920,48 @@ fn dispatch(request: Value, state: &mut DemoState) -> Value {
                 "available": available
             })
         }
+        "thread_priority" => {
+            let mut row = state.thread(SECONDARY_THREAD);
+            row["priority"] = json!("unread");
+            json!({"threads": [], "unread": [row]})
+        }
+        "project_pin" => {
+            let path = &request["project_path"];
+            let mut paths = state.pin_layout["pinned_projects"].as_array().cloned().unwrap_or_default();
+            paths.retain(|p| p != path);
+            if request["pinned"] == true {
+                paths.push(path.clone());
+                state.pin_layout["show_projects"] = json!(true);
+            }
+            state.pin_layout["pinned_projects"] = json!(paths);
+            json!({"layout": state.pin_layout})
+        }
+        "pin_layout_set" => {
+            state.pin_layout = request["layout"].clone();
+            json!({"layout": state.pin_layout})
+        }
         "thread_pins" => {
             let thread_ids = state.pinned_thread.iter().collect::<Vec<_>>();
             let threads = thread_ids
                 .iter()
                 .map(|thread_id| state.thread(thread_id))
                 .collect::<Vec<_>>();
-            json!({"available": true, "section_id": "demo-pins", "thread_ids": thread_ids, "threads": threads})
+            json!({"available": true, "section_id": "demo-pins", "layout":state.pin_layout, "thread_ids": thread_ids, "threads": threads})
         }
         "thread_goal_get" => json!({
             "thread_id": thread_id,
             "goal": if thread_id == PRIMARY_THREAD { state.goal.clone() } else { Value::Null },
         }),
-        "async_questions" => json!({"questions": []}),
+        "async_questions" => json!({"questions": [], "notices": []}),
+        "thread_goal_clear" => {
+            if thread_id == PRIMARY_THREAD && !state.goal.is_null() {
+                if state.goal["status"] != "paused" {
+                    return error("goal_not_paused", "Pause the goal before deleting it");
+                }
+                state.goal = Value::Null;
+            }
+            json!({"action": "thread_goal_clear", "thread_id": thread_id, "goal": null})
+        }
         "thread_goal_set" => {
             if thread_id != PRIMARY_THREAD {
                 return error("goal_not_found", "the demo thread has no goal");
@@ -1085,7 +1119,7 @@ fn dispatch(request: Value, state: &mut DemoState) -> Value {
                 );
             };
             let pending = state.pending.remove(index);
-            json!({"id": pending.id, "thread_id": pending.thread_id, "text": pending.text, "message_action": pending.action, "queue_deleted": true})
+            json!({"id": pending.id, "thread_id": pending.thread_id, "text": pending.prompt, "attachments": pending.attachments, "message_action": pending.action, "queue_deleted": true})
         }
         "pending_messages_merge" => {
             let requested_id = request
@@ -1133,7 +1167,7 @@ fn dispatch(request: Value, state: &mut DemoState) -> Value {
                 polls: 0,
                 attachments: Vec::new(),
             });
-            json!({"action":"pending_messages_merge", "thread_id":thread_id, "merged_count":mergeable.len(), "message":{"id":merged_id,"text":merged_text}})
+            json!({"action":"pending_messages_merge", "thread_id":thread_id, "merged_count":mergeable.len(), "removed_ids":mergeable.iter().map(|entry| &entry.id).collect::<Vec<_>>(), "message":{"id":merged_id,"text":merged_text}})
         }
         "pending_message_start" => {
             if state.active_thread.is_some() {
@@ -1160,7 +1194,17 @@ fn dispatch(request: Value, state: &mut DemoState) -> Value {
             state.start_run(pending);
             json!({"action": "pending_message_start", "status": "accepted", "pending_id": requested_id, "thread_id": thread_id, "turn_id": "demo-turn-processing"})
         }
-        "send" | "steer" => {
+        "draft_send" => {
+            let Some(item) = state.pending.iter_mut().find(|p| {
+                p.thread_id == thread_id && p.action == "draft" && request["id"] == p.id
+            }) else {
+                return error("draft_not_found", "Draft no longer exists");
+            };
+            item.action = "queue".into();
+            item.status = "queued".into();
+            json!({"status":"queued","pending_id":item.id})
+        }
+        "draft_save" | "send" | "steer" => {
             let text = request
                 .get("text")
                 .and_then(Value::as_str)
@@ -1191,7 +1235,7 @@ fn dispatch(request: Value, state: &mut DemoState) -> Value {
             {
                 return error("no_active_turn", "start a demo run before steering it");
             }
-            let action = if command == "steer" { "steer" } else { "queue" };
+            let action = match command { "steer" => "steer", "draft_save" => "draft", _ => "queue" };
             let id = request
                 .get("submission_id")
                 .and_then(Value::as_str)
@@ -1232,11 +1276,11 @@ fn dispatch(request: Value, state: &mut DemoState) -> Value {
                     text: summary,
                     prompt: text.to_owned(),
                     action: action.to_owned(),
-                    status: format!("{action}ing"),
+                    status: if action == "draft" { action.into() } else { format!("{action}ing") },
                     polls: 0,
                     attachments,
                 });
-                json!({"action": command, "status": if command == "steer" { "steered" } else { "queued" }, "pending_id": id, "thread_id": thread_id, "target": "demo_wasm"})
+                json!({"id":id, "action": command, "status": if action == "draft" { "draft" } else if command == "steer" { "steered" } else { "queued" }, "pending_id": id, "thread_id": thread_id, "target": "demo_wasm"})
             }
         }
         "thread_activity" => state.activity(thread_id),
@@ -1301,6 +1345,16 @@ fn dispatch(request: Value, state: &mut DemoState) -> Value {
                 "text": "Please summarize the current implementation and keep the answer concise.",
                 "backend": "demo_wasm"
             })
+        }
+        "thread_approval_mode" => {
+            if let Some(mode) = request.get("mode") {
+                let Some(mode @ ("auto_review" | "full_access")) = mode.as_str() else {
+                    return error("invalid_request", "unknown approval mode");
+                };
+                state.approvals.insert(thread_id.to_owned(), mode.to_owned());
+            }
+            json!({"thread_id":thread_id, "mode":state.approvals.get(thread_id)
+                .map(String::as_str).unwrap_or("auto_review")})
         }
         "thread_settings_update" => {
             state.model = request
@@ -1512,6 +1566,22 @@ mod tests {
                 state,
             ));
         }
+    }
+
+    #[test]
+    fn drafts_only_queue_after_explicit_send() {
+        let mut state = DemoState::new();
+        let saved = result(dispatch(json!({
+            "command":"draft_save", "thread_id":PRIMARY_THREAD,
+            "submission_id":"example", "text":"later",
+        }), &mut state));
+        land_pending_message(&mut state);
+        assert_eq!(state.pending_messages()["messages"][0]["status"], "draft");
+        let send = json!({"command":"draft_send","thread_id":PRIMARY_THREAD,"id":saved["id"]});
+        assert_eq!(result(dispatch(send.clone(), &mut state))["status"], "queued");
+        assert_eq!(dispatch(send, &mut state)["ok"], false);
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(state.pending[0].action, "queue");
     }
 
     #[test]
@@ -1766,6 +1836,7 @@ mod tests {
             &mut state,
         ));
         assert_eq!(merged["merged_count"], 2);
+        assert_eq!(merged["removed_ids"], json!(["queue-a", "queue-b"]));
         assert_eq!(state.pending.len(), 1);
         assert_eq!(state.pending[0].text, "First request\n\nSecond request");
         assert_eq!(state.pending[0].status, "queued");

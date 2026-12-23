@@ -46,6 +46,10 @@ struct CachedMessages {
 
 #[derive(Debug, Clone, Default)]
 struct PendingTurnMetadata {
+    agent_path: Option<String>,
+    parent_prompts: Arc<Vec<Value>>,
+    parent_turn_id: Option<String>,
+    root_turn_id: Option<String>,
     message_start: usize,
     turn_id: Option<String>,
     usage: Option<Value>,
@@ -57,34 +61,189 @@ struct ToolRecordLocation {
     output: Option<RecordLocation>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Deserialize)]
+struct HistoryBase {
+    thread_id: String,
+    end_ordinal_exclusive: u64,
+    end_byte_offset: Option<u64>,
+}
+
+fn history_base(path: &Path) -> Option<HistoryBase> {
+    let mut header = Vec::new();
+    BufReader::new(rollout_reader(path, 0).ok()?).take(4 * 1024 * 1024)
+        .read_until(b'\n', &mut header).ok()?;
+    #[derive(Deserialize)]
+    struct Header {
+        #[serde(rename = "type")]
+        kind: String,
+        payload: Meta,
+    }
+    #[derive(Deserialize)]
+    struct Meta {
+        history_base: Option<HistoryBase>,
+    }
+    let record: Header = serde_json::from_slice(&header).ok()?;
+    if record.kind != "session_meta" {
+        return None;
+    }
+    record.payload.history_base
+}
+
+#[derive(Debug, Clone)]
 struct RecordLocation {
+    source: Option<Arc<PathBuf>>,
     offset: u64,
     len: usize,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawRolloutRecord<'a> {
+    timestamp: Option<&'a str>,
     ordinal: Option<u64>,
     #[serde(rename = "type")]
     record_type: &'a str,
     #[serde(borrow)]
-    payload: Option<&'a RawValue>,
+    payload: Option<RawPayloadHeader<'a>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawPayloadHeader<'a> {
-    #[serde(rename = "type")]
+    #[serde(default, rename = "type")]
     payload_type: &'a str,
+    namespace: Option<&'a str>,
+    name: Option<&'a str>,
     call_id: Option<&'a str>,
     #[serde(borrow)]
     output: Option<&'a RawValue>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SubagentProgress {
+    pub id: String,
+    pub name: String,
+    pub event_id: String,
+    pub status: String,
+    pub timestamp: String,
+    pub tool: Option<String>,
+    pub tool_running: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct DelegationActivity {
+    is_child: Option<bool>,
+    children: Vec<SubagentProgress>,
+    last_tool: Option<(String, String, String)>,
+    finished: Option<(String, String)>,
+}
+
+impl DelegationActivity {
+    fn observe(&mut self, record: &Value) {
+        let payload = &record["payload"];
+        if record["type"] == "session_meta" {
+            // A spawned rollout may include the parent's session_meta after its own.
+            self.is_child.get_or_insert_with(|| {
+                payload["agent_path"].is_string() || payload["source"].get("subagent").is_some()
+            });
+            return;
+        }
+        let Some(ts) = record["timestamp"].as_str() else {
+            return;
+        };
+        match (record["type"].as_str(), payload["type"].as_str()) {
+            (Some("event_msg"), Some("task_started")) => {
+                self.children
+                    .retain(|agent| !matches!(agent.status.as_str(), "completed" | "interrupted"));
+                self.finished = None;
+                self.last_tool = None;
+            }
+            (Some("event_msg"), Some(kind @ ("task_complete" | "turn_aborted"))) => {
+                self.finished = Some((
+                    if kind == "task_complete" {
+                        "completed"
+                    } else {
+                        "interrupted"
+                    }
+                    .into(),
+                    ts.into(),
+                ));
+            }
+            (Some("event_msg"), Some("item_completed"))
+                if payload["item"]["type"] == "SubAgentActivity" =>
+            {
+                let item = &payload["item"];
+                let (Some(id), Some(event_id), Some(kind)) = (
+                    item["agent_thread_id"].as_str(),
+                    item["id"].as_str(),
+                    item["kind"].as_str(),
+                ) else {
+                    return;
+                };
+                if !matches!(kind, "started" | "interacted" | "completed" | "interrupted") {
+                    return;
+                }
+                let name = item["agent_path"]
+                    .as_str()
+                    .and_then(|s| s.rsplit('/').find(|p| !p.is_empty()))
+                    .unwrap_or(id);
+                let next = SubagentProgress {
+                    id: id.into(),
+                    name: name.into(),
+                    event_id: event_id.into(),
+                    status: kind.into(),
+                    timestamp: ts.into(),
+                    tool: None,
+                    tool_running: false,
+                };
+                if let Some(existing) = self.children.iter_mut().find(|child| child.id == id) {
+                    *existing = next;
+                } else {
+                    self.children.push(next);
+                }
+            }
+            (Some("response_item"), Some("custom_tool_call" | "function_call"))
+                if self.is_child == Some(true) =>
+            {
+                let (Some(name), Some(call_id)) =
+                    (payload["name"].as_str(), payload["call_id"].as_str())
+                else {
+                    return;
+                };
+                let name = if name == "exec" {
+                    payload["input"]
+                        .as_str()
+                        .and_then(|s| parse_wrapped_tool_calls("", "", s))
+                        .and_then(|mut calls| calls.pop())
+                        .map(|tool| {
+                            if tool.name == "write_stdin"
+                                && (tool.input["chars"].as_str() == Some("")
+                                    || tool.input["request"]
+                                        .as_str()
+                                        .and_then(|s| js_string_field(s, "chars"))
+                                        .as_deref()
+                                        == Some(""))
+                            {
+                                "terminal_wait".into()
+                            } else {
+                                tool.name
+                            }
+                        })
+                        .unwrap_or_else(|| name.into())
+                } else {
+                    name.into()
+                };
+                self.last_tool = Some((name, ts.into(), call_id.into()));
+            }
+            _ => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CachedActivity {
+    delegation: DelegationActivity,
     processed_len: u64,
     active_turn_id: Option<String>,
+    active_turn_started_at_ms: Option<u64>,
     active_tools: Vec<(String, String)>,
     total_usage: Option<TokenUsageBreakdown>,
     turn_usage_baseline: TokenUsageBreakdown,
@@ -131,6 +290,10 @@ pub struct ThreadSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ThreadMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_completed_at: Option<u64>,
+    #[serde(flatten)]
+    pub origin: crate::delegation::MessageOrigin,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -681,6 +844,8 @@ pub struct ProjectThreadSummary {
     pub source: Option<String>,
     pub archived: bool,
     #[serde(default)]
+    pub compressed: bool,
+    #[serde(default)]
     pub pinned: bool,
 }
 
@@ -697,6 +862,7 @@ pub struct MessagePage {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageReadProfile {
+    pub parent_prompts: Arc<Vec<Value>>,
     pub cache: &'static str,
     pub rollout_bytes: u64,
     pub ordinal_repair_required: bool,
@@ -724,6 +890,10 @@ pub struct ThreadStatistics {
     active_model: Option<String>,
     #[serde(skip)]
     active_effort: Option<String>,
+    #[serde(skip)]
+    response_usage_source: bool,
+    #[serde(skip)]
+    seen_response_ids: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -761,7 +931,62 @@ impl TokenUsageBreakdown {
 }
 
 impl ThreadStatistics {
+    fn record_response_usage(&mut self, response_id: Option<&str>, usage: TokenUsageBreakdown) {
+        if let Some(id) = response_id {
+            if !self.seen_response_ids.insert(id.to_owned()) {
+                return;
+            }
+        }
+        if !self.response_usage_source {
+            self.response_usage_source = true;
+            self.total_tokens = 0;
+            self.input_tokens = 0;
+            self.cached_input_tokens = 0;
+            self.cache_write_input_tokens = 0;
+            self.output_tokens = 0;
+            self.reasoning_output_tokens = 0;
+            self.model_usage.clear();
+            self.model_effort_usage.clear();
+        }
+        let mut totals = TokenUsageBreakdown {
+            total_tokens: self.total_tokens,
+            input_tokens: self.input_tokens,
+            cached_input_tokens: self.cached_input_tokens,
+            cache_write_input_tokens: self.cache_write_input_tokens,
+            output_tokens: self.output_tokens,
+            reasoning_output_tokens: self.reasoning_output_tokens,
+        };
+        totals.add(usage);
+        self.total_tokens = totals.total_tokens;
+        self.input_tokens = totals.input_tokens;
+        self.cached_input_tokens = totals.cached_input_tokens;
+        self.cache_write_input_tokens = totals.cache_write_input_tokens;
+        self.output_tokens = totals.output_tokens;
+        self.reasoning_output_tokens = totals.reasoning_output_tokens;
+        let model = self
+            .active_model
+            .clone()
+            .unwrap_or_else(|| "unknown".to_owned());
+        let effort = self
+            .active_effort
+            .clone()
+            .unwrap_or_else(|| "unknown".to_owned());
+        self.model_usage
+            .entry(model.clone())
+            .or_default()
+            .add(usage);
+        self.model_effort_usage
+            .entry(model)
+            .or_default()
+            .entry(effort)
+            .or_default()
+            .add(usage);
+    }
+
     fn record_token_usage(&mut self, current: TokenUsageBreakdown) {
+        if self.response_usage_source {
+            return;
+        }
         let previous = TokenUsageBreakdown {
             total_tokens: self.total_tokens,
             input_tokens: self.input_tokens,
@@ -862,10 +1087,14 @@ pub struct RolloutOrdinalRepair {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ThreadActivity {
+    #[serde(skip)]
+    delegation: DelegationActivity,
     pub file_len: u64,
     pub updated_at_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_turn_id: Option<String>,
+    #[serde(skip)]
+    pub active_turn_started_at_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -940,6 +1169,190 @@ impl SessionStore {
         Ok(usage)
     }
 
+    pub fn thread_usage(
+        &self,
+        thread_id: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Option<Value>> {
+        let Some(thread) = self.find_thread(thread_id)? else {
+            return Ok(None);
+        };
+        if thread.rollout_path.as_os_str().is_empty() {
+            return Err(anyhow!("thread rollout is unavailable"));
+        }
+        let from_seconds = from.map(parse_usage_boundary).transpose()?;
+        let to_seconds = to.map(parse_usage_boundary).transpose()?;
+        if from_seconds
+            .zip(to_seconds)
+            .is_some_and(|(from, to)| from >= to)
+        {
+            return Err(anyhow!("--from must be earlier than --to"));
+        }
+        let mut current = TokenUsageBreakdown::default();
+        let mut previous_legacy = TokenUsageBreakdown::default();
+        let mut selected = TokenUsageBreakdown::default();
+        let mut models: BTreeMap<String, BTreeMap<String, TokenUsageBreakdown>> = BTreeMap::new();
+        let mut turns: HashMap<String, (String, String)> = HashMap::new();
+        let mut active_turn = None::<String>;
+        let mut records = Vec::new();
+        let mut latest_at = None::<String>;
+        let mut relevant = Vec::new();
+        for line in BufReader::new(rollout_reader(&thread.rollout_path, 0)?).lines() {
+            let line = line?;
+            if !line.contains("\"token_usage_record\"")
+                && !line.contains("\"token_count\"")
+                && !line.contains("\"turn_context\"")
+            {
+                continue;
+            }
+            let Ok(record) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            relevant.push(record);
+        }
+        let has_response_records = relevant.iter().any(|record| {
+            record.get("type").and_then(Value::as_str) == Some("token_usage_record")
+                && record.pointer("/payload/thread_token_usage").is_some()
+        });
+        let mut seen_responses = HashSet::new();
+        for record in relevant {
+            if record.get("type").and_then(Value::as_str) == Some("turn_context") {
+                let payload = &record["payload"];
+                if let Some(id) = payload.get("turn_id").and_then(Value::as_str) {
+                    active_turn = Some(id.to_owned());
+                    turns.insert(
+                        id.to_owned(),
+                        (
+                            payload
+                                .get("model")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown")
+                                .to_owned(),
+                            payload
+                                .get("effort")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown")
+                                .to_owned(),
+                        ),
+                    );
+                }
+                continue;
+            }
+            let payload = &record["payload"];
+            let record_type = record.get("type").and_then(Value::as_str);
+            if has_response_records && record_type != Some("token_usage_record") {
+                continue;
+            }
+            let cumulative = match record_type {
+                Some("token_usage_record") => payload.get("thread_token_usage"),
+                Some("event_msg")
+                    if payload.get("type").and_then(Value::as_str) == Some("token_count") =>
+                {
+                    payload.pointer("/info/total_token_usage")
+                }
+                _ => None,
+            };
+            let Some(cumulative) = cumulative else {
+                continue;
+            };
+            let Some(timestamp) = record.get("timestamp").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(at) = rollout_timestamp_seconds(timestamp) else {
+                continue;
+            };
+            if let Some(response_id) = payload.get("response_id").and_then(Value::as_str) {
+                if !seen_responses.insert(response_id.to_owned()) {
+                    continue;
+                }
+            }
+            let delta = if record_type == Some("token_usage_record") {
+                payload
+                    .get("usage")
+                    .map(TokenUsageBreakdown::from_rollout)
+                    .unwrap_or_else(|| {
+                        let next = TokenUsageBreakdown::from_rollout(cumulative);
+                        let delta = if next.total_tokens < previous_legacy.total_tokens {
+                            next
+                        } else {
+                            next.since(previous_legacy)
+                        };
+                        previous_legacy = next;
+                        delta
+                    })
+            } else {
+                let next = TokenUsageBreakdown::from_rollout(cumulative);
+                let delta = if next.total_tokens < previous_legacy.total_tokens {
+                    next
+                } else {
+                    next.since(previous_legacy)
+                };
+                previous_legacy = next;
+                delta
+            };
+            current.add(delta);
+            latest_at = Some(timestamp.to_owned());
+            if delta.total_tokens == 0
+                || from_seconds.is_some_and(|from| at < from)
+                || to_seconds.is_some_and(|to| at >= to)
+            {
+                continue;
+            }
+            let turn_id = payload
+                .get("turn_id")
+                .and_then(Value::as_str)
+                .or(active_turn.as_deref());
+            let (model, effort) = turn_id
+                .and_then(|id| turns.get(id))
+                .cloned()
+                .unwrap_or_else(|| ("unknown".to_owned(), "unknown".to_owned()));
+            selected.add(delta);
+            models
+                .entry(model.clone())
+                .or_default()
+                .entry(effort.clone())
+                .or_default()
+                .add(delta);
+            records.push(json!({
+                "timestamp": timestamp,
+                "turn_id": turn_id,
+                "response_id": payload.get("response_id").and_then(Value::as_str),
+                "model": model,
+                "effort": effort,
+                "usage": delta,
+            }));
+        }
+        let total_records = records.len();
+        let page = records
+            .into_iter()
+            .rev()
+            .skip(offset as usize)
+            .take(limit as usize)
+            .collect::<Vec<_>>();
+        Ok(Some(json!({
+            "thread_id": thread_id,
+            "from": from,
+            "to": to,
+            "range_semantics": "from inclusive, to exclusive",
+            "current": current,
+            "current_recorded_at": latest_at,
+            "current_counter_scope": "thread_ledger",
+            "current_counter_epoch": format!("{thread_id}:{}:v1", if has_response_records { "response_usage" } else { "legacy_token_count" }),
+            "current_source": if has_response_records { "token_usage_record.usage" } else { "event_msg.token_count.total_token_usage" },
+            "selected": selected,
+            "model_effort_usage": models,
+            "model_effort_attribution": "turn_context_or_unknown",
+            "records": page,
+            "records_total": total_records,
+            "offset": offset,
+            "limit": limit,
+            "has_more": (offset as usize).saturating_add(limit as usize) < total_records,
+        })))
+    }
+
     fn scan_token_usage_windows(&self, now: u64) -> Result<TokenUsageWindows> {
         let seven_cutoff = now.saturating_sub(7 * 86_400);
         let thirty_cutoff = now.saturating_sub(30 * 86_400);
@@ -959,7 +1372,7 @@ impl SessionStore {
             {
                 continue;
             }
-            let file = File::open(&path)?;
+            let file = rollout_reader(&path, 0)?;
             let mut previous = TokenUsageBreakdown::default();
             for line in BufReader::new(file).lines() {
                 let line = line?;
@@ -1020,20 +1433,27 @@ impl SessionStore {
                 ..RolloutOrdinalRepair::default()
             });
         };
+        if compressed(&thread.rollout_path) {
+            anyhow::bail!("Compressed history is read-only. Resume the thread before repairing it.");
+        }
         let repaired = repair_rollout_ordinal_file(&thread.rollout_path, mismatch)?;
-        self.invalidate_summary_cache();
-        if let Ok(mut cache) = self.message_cache.lock() {
-            cache.remove(&thread.rollout_path);
-        }
-        if let Ok(mut cache) = self.activity_cache.lock() {
-            cache.remove(&thread.rollout_path);
-        }
+        self.invalidate_history_cache(&thread.rollout_path);
         Ok(RolloutOrdinalRepair {
             scanned_files: 1,
             repaired_files: 1,
             renumbered_records: repaired.renumbered_records,
             backups: vec![repaired.backup],
         })
+    }
+
+    pub fn invalidate_history_cache(&self, path: &Path) {
+        self.invalidate_summary_cache();
+        if let Ok(mut cache) = self.message_cache.lock() {
+            cache.remove(path);
+        }
+        if let Ok(mut cache) = self.activity_cache.lock() {
+            cache.remove(path);
+        }
     }
 
     pub fn invalidate_summary_cache(&self) {
@@ -1168,7 +1588,8 @@ impl SessionStore {
         // one, the cached/ephemeral summary must stop masking its messages.
         if thread
             .as_ref()
-            .is_none_or(|summary| summary.rollout_path.as_os_str().is_empty())
+            .is_none_or(|summary| !summary.rollout_path.is_file() ||
+                (compressed(&summary.rollout_path) && summary.rollout_path.with_extension("").is_file()))
         {
             if let Some(stored) = self.find_rollout_thread(thread_id, false)? {
                 if let Ok(mut ephemeral) = self.ephemeral_threads.lock() {
@@ -1216,6 +1637,7 @@ impl SessionStore {
         collect_rollout_files(&self.codex_home.join("sessions"), false, &mut files)?;
         collect_rollout_files(&self.codex_home.join("archived_sessions"), true, &mut files)?;
         let mut found: Option<ThreadSummary> = None;
+        let registry = std::cell::LazyCell::new(|| self.rollout_registry());
         for (path, archived) in files.into_iter().filter(|(path, _)| {
             path.file_name()
                 .and_then(|name| name.to_str())
@@ -1225,10 +1647,9 @@ impl SessionStore {
                 read_rollout_summary_mode(&path, archived, &titles, require_subagent)?
                     .filter(|summary| summary.id == thread_id)
             {
-                if found
-                    .as_ref()
-                    .is_none_or(|existing| existing.updated_at_ms < summary.updated_at_ms)
-                {
+                if found.as_ref().is_none_or(|existing| {
+                    prefer_rollout_summary(&summary, existing, registry.as_ref())
+                }) {
                     found = Some(summary);
                 }
             }
@@ -1243,7 +1664,7 @@ impl SessionStore {
         if thread.rollout_path.as_os_str().is_empty() {
             return Ok((None, None));
         }
-        let file = File::open(&thread.rollout_path)
+        let file = rollout_reader(&thread.rollout_path, 0)
             .with_context(|| format!("failed to open {}", thread.rollout_path.display()))?;
         let mut model = None;
         let mut effort = None;
@@ -1497,6 +1918,27 @@ impl SessionStore {
         )
     }
 
+    // Capture the same opaque revision as thread/list before reading the page.
+    // No receipt (older Codex, database busy, already read) means no write.
+    pub fn unread_revision(&self, thread_id: &str) -> Option<(String, String)> {
+        let db = self.rollout_registry()?;
+        db.busy_timeout(Duration::ZERO).ok()?;
+        db.query_row(
+            "SELECT revision, last_published_turn FROM thread_read_receipts
+             WHERE thread_id = ?1 AND first_unread_turn IS NOT NULL",
+            [thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).ok()
+    }
+
+    fn rollout_registry(&self) -> Option<rusqlite::Connection> {
+        rusqlite::Connection::open_with_flags(
+            self.codex_home.join("state_5.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .ok()
+    }
+
     fn scan_threads(&self) -> Result<Vec<ThreadSummary>> {
         let titles = self.read_title_index()?;
         let mut files = Vec::new();
@@ -1504,14 +1946,19 @@ impl SessionStore {
         collect_rollout_files(&self.codex_home.join("archived_sessions"), true, &mut files)?;
 
         let mut by_id = HashMap::<(String, bool), ThreadSummary>::new();
+        let registry = std::cell::LazyCell::new(|| self.rollout_registry());
         for (path, archived) in files {
-            let Some(summary) = read_rollout_summary(&path, archived, &titles)? else {
-                continue;
+            let summary = match read_rollout_summary(&path, archived, &titles) {
+                Ok(Some(summary)) => summary,
+                Ok(None) => continue,
+                Err(_) if compressed(&path) || !path.exists() => continue,
+                Err(error) => return Err(error),
             };
 
             let key = (summary.id.clone(), summary.archived);
             match by_id.get(&key) {
-                Some(existing) if existing.updated_at_ms >= summary.updated_at_ms => {}
+                Some(existing)
+                    if !prefer_rollout_summary(&summary, existing, registry.as_ref()) => {}
                 _ => {
                     by_id.insert(key, summary);
                 }
@@ -1600,6 +2047,7 @@ impl SessionStore {
                 },
                 MessageReadProfile {
                     cache: "empty",
+                    parent_prompts: Arc::default(),
                     rollout_bytes: 0,
                     ordinal_repair_required: false,
                     statistics: ThreadStatistics::default(),
@@ -1677,6 +2125,13 @@ impl SessionStore {
         Ok((mode, file_len))
     }
 
+    fn message_thread(&self, thread_id: &str) -> Result<Option<ThreadSummary>> {
+        match self.find_thread(thread_id)? {
+            Some(thread) => Ok(Some(thread)),
+            None => self.find_subagent_thread(thread_id),
+        }
+    }
+
     pub fn read_message_content(
         &self,
         thread_id: &str,
@@ -1684,7 +2139,7 @@ impl SessionStore {
         content_index: usize,
         content_end: Option<usize>,
     ) -> Result<Option<Value>> {
-        let Some(summary) = self.find_thread(thread_id)? else {
+        let Some(summary) = self.message_thread(thread_id)? else {
             return Ok(None);
         };
         if summary.rollout_path.as_os_str().is_empty() {
@@ -1735,7 +2190,7 @@ impl SessionStore {
         thread_id: &str,
         message_index: usize,
     ) -> Result<Option<ThreadMessage>> {
-        let Some(summary) = self.find_thread(thread_id)? else {
+        let Some(summary) = self.message_thread(thread_id)? else {
             return Ok(None);
         };
         if summary.rollout_path.as_os_str().is_empty() {
@@ -1745,7 +2200,7 @@ impl SessionStore {
         let Some(mut message) = messages.get(message_index).cloned() else {
             return Ok(None);
         };
-        self.hydrate_tool_outputs(&summary.rollout_path, &mut message)?;
+        self.hydrate_tool_outputs(&summary.rollout_path, std::slice::from_mut(&mut message))?;
         Ok(Some(message))
     }
 
@@ -1834,6 +2289,30 @@ impl SessionStore {
         Ok(self.messages_for_path_profiled(path)?.0)
     }
 
+    // A fork may store only the suffix. Older self-contained forks also
+    // have forked_from_id, so only an explicit history_base inherits records.
+    fn inherited_segments(&self, path: &Path) -> Vec<(PathBuf, HistoryBase)> {
+        let mut segments = Vec::new();
+        let mut current = path.to_owned();
+        let mut visited = HashSet::new();
+        let mut ceiling = u64::MAX;
+        while visited.insert(current.clone()) && visited.len() <= 32 {
+            let Some(mut base) = history_base(&current) else { break };
+            ceiling = ceiling.min(base.end_ordinal_exclusive);
+            if ceiling == 0 { break }
+            base.end_ordinal_exclusive = ceiling;
+            let parent = [false, true].into_iter().find_map(|subagent| {
+                self.find_rollout_thread(&base.thread_id, subagent).ok().flatten()
+            });
+            let Some(parent) = parent else { break };
+            current = parent.rollout_path;
+            if visited.contains(&current) { break }
+            segments.push((current.clone(), base));
+        }
+        segments.reverse();
+        segments
+    }
+
     fn messages_for_path_profiled(
         &self,
         path: &Path,
@@ -1868,13 +2347,14 @@ impl SessionStore {
                         entry.messages.clone(),
                         MessageReadProfile {
                             cache: "memory_hit",
+                            parent_prompts: entry.pending_turn.parent_prompts.clone(),
                             rollout_bytes: file_len,
                             ordinal_repair_required: entry.ordinal_repair_required,
                             statistics: entry.statistics.clone(),
                         },
                     ));
                 }
-                if entry.file_identity == file_identity && file_len > entry.file_len {
+                if !compressed(path) && entry.file_identity == file_identity && file_len > entry.file_len {
                     cache.remove(path)
                 } else {
                     cache.remove(path);
@@ -1891,6 +2371,7 @@ impl SessionStore {
             entry.processed_len = read_rollout_messages_from(
                 path,
                 entry.processed_len,
+                None,
                 Arc::make_mut(&mut entry.messages),
                 &mut entry.seen_ids,
                 &mut entry.tool_locations,
@@ -1906,11 +2387,13 @@ impl SessionStore {
             let messages = entry.messages.clone();
             let ordinal_repair_required = entry.ordinal_repair_required;
             let statistics = entry.statistics.clone();
+            let parent_prompts = entry.pending_turn.parent_prompts.clone();
             self.insert_message_cache(path, entry);
             return Ok((
                 messages,
                 MessageReadProfile {
                     cache: "incremental",
+                    parent_prompts,
                     rollout_bytes: file_len,
                     ordinal_repair_required,
                     statistics,
@@ -1926,9 +2409,18 @@ impl SessionStore {
         let mut expected_ordinal = None;
         let mut ordinal_repair_required = false;
         let mut statistics = ThreadStatistics::default();
+        // Keep cursors, repair decisions and usage local to the child.
+        for (ancestor, base) in self.inherited_segments(path) {
+            read_rollout_messages_from(
+                &ancestor, 0, Some(&base), &mut messages, &mut seen_ids,
+                &mut tool_locations, &mut tool_records, &mut PendingTurnMetadata::default(),
+                &mut None, &mut false, &mut ThreadStatistics::default(),
+            )?;
+        }
         let processed_len = read_rollout_messages_from(
             path,
             0,
+            None,
             &mut messages,
             &mut seen_ids,
             &mut tool_locations,
@@ -1938,6 +2430,7 @@ impl SessionStore {
             &mut ordinal_repair_required,
             &mut statistics,
         )?;
+        let parent_prompts = pending_turn.parent_prompts.clone();
         let messages = Arc::new(messages);
         self.insert_message_cache(
             path,
@@ -1961,6 +2454,7 @@ impl SessionStore {
             messages,
             MessageReadProfile {
                 cache: "cold",
+                parent_prompts,
                 rollout_bytes: file_len,
                 ordinal_repair_required,
                 statistics,
@@ -1986,30 +2480,47 @@ impl SessionStore {
     fn hydrated_messages_for_path(&self, path: &Path) -> Result<Vec<ThreadMessage>> {
         let messages = self.messages_for_path(path)?;
         let mut messages = messages.as_ref().clone();
-        for message in &mut messages {
-            self.hydrate_tool_outputs(path, message)?;
-        }
+        self.hydrate_tool_outputs(path, &mut messages)?;
         Ok(messages)
     }
 
-    fn hydrate_tool_outputs(&self, path: &Path, message: &mut ThreadMessage) -> Result<()> {
-        let locations = self.message_cache.lock().ok().map(|cache| {
-            message
-                .tools
-                .iter()
-                .map(|tool| {
-                    cache
-                        .get(path)
-                        .and_then(|entry| entry.tool_records.get(&tool.call_id))
-                        .and_then(|record| record.output)
+    fn hydrate_tool_outputs(&self, path: &Path, messages: &mut [ThreadMessage]) -> Result<()> {
+        let mut records = {
+            let cache = self.message_cache.lock().map_err(|_| anyhow!("message cache poisoned"))?;
+            let Some(entry) = cache.get(path) else { return Ok(()) };
+            messages.iter_mut().flat_map(|message| &mut message.tools)
+                .filter_map(|tool| {
+                    let location = entry.tool_records.get(&tool.call_id)?.output.clone()?;
+                    Some((location, tool))
                 })
                 .collect::<Vec<_>>()
+        };
+        // Finish parallel calls in file order so a compressed history only
+        // needs one forward pass, even for a full thread export.
+        records.sort_unstable_by(|(a, _), (b, _)| {
+            (&a.source, a.offset).cmp(&(&b.source, b.offset))
         });
-        for (tool, location) in message.tools.iter_mut().zip(locations.unwrap_or_default()) {
-            let Some(location) = location else {
-                continue;
+        let mut previous_source = None;
+        let mut stream = None;
+        let mut position = 0;
+        for (location, tool) in records {
+            if previous_source != location.source {
+                stream = None;
+                previous_source = location.source.clone();
+            }
+            let path = location.source.as_deref().map(PathBuf::as_path).unwrap_or(path);
+            let record = if compressed(path) {
+                if stream.is_none() || location.offset < position {
+                    stream = Some(rollout_reader(path, location.offset)?);
+                    position = location.offset;
+                }
+                let reader = stream.as_mut().unwrap();
+                std::io::copy(&mut reader.by_ref().take(location.offset - position), &mut std::io::sink())?;
+                position = location.offset + location.len as u64;
+                read_json_record(reader, location.len)?
+            } else {
+                read_json_record(rollout_reader(path, location.offset)?, location.len)?
             };
-            let record = read_json_record(path, location)?;
             tool.output = record.pointer("/payload/output").cloned();
         }
         Ok(())
@@ -2027,9 +2538,11 @@ impl SessionStore {
         };
         if summary.rollout_path.as_os_str().is_empty() {
             return Ok(Some(ThreadActivity {
+                delegation: DelegationActivity::default(),
                 file_len: 0,
                 updated_at_ms: summary.updated_at_ms,
                 active_turn_id: None,
+                active_turn_started_at_ms: None,
                 phase: None,
                 active_tool: None,
                 active_tool_call_id: None,
@@ -2041,6 +2554,57 @@ impl SessionStore {
             }));
         }
         read_thread_activity(&summary.rollout_path, &self.activity_cache).map(Some)
+    }
+
+    pub fn subagent_progress(&self, parent: &ThreadActivity) -> Vec<SubagentProgress> {
+        let mut children = parent.delegation.children.clone();
+        let registry = std::cell::LazyCell::new(|| self.rollout_registry());
+        for child in &mut children {
+            if matches!(child.status.as_str(), "completed" | "interrupted") {
+                continue;
+            }
+            let path = registry
+                .as_ref()
+                .and_then(|db| {
+                    db.query_row(
+                        "SELECT rollout_path FROM threads WHERE id = ?1",
+                        [&child.id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .ok()
+                })
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    self.find_subagent_thread(&child.id)
+                        .ok()
+                        .flatten()
+                        .map(|thread| thread.rollout_path)
+                });
+            let Some(path) = path else { continue };
+            let Ok(activity) = read_thread_activity(&path, &self.activity_cache) else {
+                continue;
+            };
+            if let Some((outcome, ts)) = &activity.delegation.finished {
+                if ts >= &child.timestamp {
+                    child.status.clone_from(outcome);
+                    child.timestamp.clone_from(ts);
+                    continue;
+                }
+            }
+            if activity.active_turn_id.is_some() {
+                child.status = "running".into();
+                if let Some((name, ts, call_id)) = activity.delegation.last_tool {
+                    child.tool = Some(name);
+                    child.tool_running =
+                        activity.active_tool_call_id.as_deref() == Some(call_id.as_str());
+                    if ts > child.timestamp {
+                        child.timestamp = ts;
+                    }
+                }
+            }
+        }
+        children
     }
 
     fn read_title_index(&self) -> Result<HashMap<String, String>> {
@@ -2082,6 +2646,46 @@ impl SessionStore {
     }
 }
 
+fn prefer_rollout_summary(
+    candidate: &ThreadSummary,
+    existing: &ThreadSummary,
+    registry: Option<&rusqlite::Connection>,
+) -> bool {
+    // Reverting a thread changes its registered path while retaining the
+    // original rollout. Other derived files can share the same session_meta.
+    if let Some(path) = registry.and_then(|db| {
+        db.query_row(
+            "SELECT rollout_path FROM threads WHERE id = ?1",
+            [&candidate.id],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+    }) {
+        let path = Path::new(&path);
+        let matches = |other: &Path| {
+            path == other || (compressed(other) && other.with_extension("") == path)
+                || fs::canonicalize(other).is_ok_and(|p| p == path)
+        };
+        let candidate_registered = matches(&candidate.rollout_path);
+        if candidate_registered != matches(&existing.rollout_path) {
+            return candidate_registered;
+        }
+    }
+
+    let is_primary = |summary: &ThreadSummary| {
+        summary
+            .rollout_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.trim_end_matches(".zst").ends_with(&format!("-{}.jsonl", summary.id)))
+    };
+    match (is_primary(candidate), is_primary(existing)) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => candidate.updated_at_ms > existing.updated_at_ms,
+    }
+}
+
 impl From<ThreadSummary> for ProjectThreadSummary {
     fn from(thread: ThreadSummary) -> Self {
         Self {
@@ -2093,6 +2697,7 @@ impl From<ThreadSummary> for ProjectThreadSummary {
             updated_at_ms: thread.updated_at_ms,
             source: thread.source,
             archived: thread.archived,
+            compressed: compressed(&thread.rollout_path),
             pinned: false,
         }
     }
@@ -2169,6 +2774,27 @@ fn project_name(path: &Path) -> String {
         .to_owned()
 }
 
+fn compressed(path: &Path) -> bool {
+    path.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.ends_with(".jsonl.zst"))
+}
+
+// Record offsets are always in decoded JSONL bytes. Never unpack into Codex's
+// session directory: Codex owns the transition back to a writable rollout.
+fn rollout_reader(path: &Path, offset: u64) -> Result<Box<dyn Read>> {
+    let mut file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    if !compressed(path) {
+        if offset != 0 {
+            file.seek(SeekFrom::Start(offset))?;
+        }
+        return Ok(Box::new(file));
+    }
+    let mut stream = zstd::stream::read::Decoder::new(file)?;
+    if offset != 0 && std::io::copy(&mut stream.by_ref().take(offset), &mut std::io::sink())? != offset {
+        anyhow::bail!("short compressed rollout at byte {offset}");
+    }
+    Ok(Box::new(stream))
+}
+
 fn collect_rollout_files(
     root: &Path,
     archived: bool,
@@ -2190,7 +2816,8 @@ fn collect_rollout_files(
         let path = entry.path();
         if file_type.is_dir() {
             collect_rollout_files(&path, archived, output)?;
-        } else if file_type.is_file() && path.extension().is_some_and(|value| value == "jsonl") {
+        } else if file_type.is_file() && (path.extension().is_some_and(|value| value == "jsonl")
+            || (compressed(&path) && !path.with_extension("").is_file())) {
             output.push((path, archived));
         }
     }
@@ -2253,6 +2880,11 @@ fn rollout_timestamp_seconds(timestamp: &str) -> Option<u64> {
     u64::try_from(days * 86_400 + hour * 3600 + minute * 60 + second - offset).ok()
 }
 
+fn parse_usage_boundary(value: &str) -> Result<u64> {
+    rollout_timestamp_seconds(value)
+        .ok_or_else(|| anyhow!("time must be RFC 3339, such as 2026-11-16T00:00:00+08:00"))
+}
+
 #[derive(Debug, Deserialize)]
 struct OrdinalRecord {
     ordinal: u64,
@@ -2270,7 +2902,7 @@ struct RepairedOrdinalFile {
 }
 
 fn first_ordinal_mismatch(path: &Path) -> Result<Option<OrdinalMismatch>> {
-    let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let file = rollout_reader(path, 0)?;
     let mut first = None;
     let mut expected = None;
     for (index, line) in BufReader::new(file).lines().enumerate() {
@@ -2407,7 +3039,7 @@ fn read_rollout_summary_mode(
     titles: &HashMap<String, String>,
     require_subagent: bool,
 ) -> Result<Option<ThreadSummary>> {
-    let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let file = rollout_reader(path, 0)?;
     let mut id = None;
     let mut cwd = None;
     let mut created_at = None;
@@ -2597,6 +3229,7 @@ fn git_branch_for_cwd(cwd: &Path) -> Option<String> {
 fn read_rollout_messages_from(
     path: &Path,
     start: u64,
+    boundary: Option<&HistoryBase>,
     messages: &mut Vec<ThreadMessage>,
     seen_ids: &mut HashSet<String>,
     tool_locations: &mut HashMap<String, (usize, usize, usize)>,
@@ -2606,11 +3239,9 @@ fn read_rollout_messages_from(
     ordinal_repair_required: &mut bool,
     statistics: &mut ThreadStatistics,
 ) -> Result<u64> {
-    let mut file =
-        File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    file.seek(SeekFrom::Start(start))
-        .with_context(|| format!("failed to seek {}", path.display()))?;
-    let mut reader = BufReader::new(file);
+    let source = boundary.map(|_| Arc::new(path.to_owned()));
+    let limit = boundary.and_then(|base| base.end_byte_offset).unwrap_or(u64::MAX);
+    let mut reader = BufReader::new(rollout_reader(path, start)?.take(limit));
     let mut processed_len = start;
     loop {
         let mut line = Vec::new();
@@ -2625,11 +3256,26 @@ fn read_rollout_messages_from(
         let Ok(envelope) = serde_json::from_slice::<RawRolloutRecord<'_>>(&line) else {
             continue;
         };
+        if let Some(base) = boundary {
+            if envelope.ordinal.map_or(base.end_byte_offset.is_none(), |n| n >= base.end_ordinal_exclusive) {
+                break;
+            }
+        }
         if let Some(ordinal) = envelope.ordinal {
             if expected_ordinal.is_some_and(|expected| expected != ordinal) {
                 *ordinal_repair_required = true;
             }
             *expected_ordinal = ordinal.checked_add(1);
+        }
+        if envelope.record_type == "session_meta" {
+            if let Ok(record) = serde_json::from_slice::<Value>(&line) {
+                let meta = &record["payload"];
+                if let Some(spawn) = meta.pointer("/source/subagent/thread_spawn") {
+                    pending_turn.agent_path = string_field(meta, "agent_path")
+                        .or_else(|| string_field(spawn, "agent_path"));
+                }
+            }
+            continue;
         }
         if envelope.record_type == "turn_context" {
             if let Ok(record) = serde_json::from_slice::<Value>(&line) {
@@ -2644,6 +3290,24 @@ fn read_rollout_messages_from(
             }
             continue;
         }
+        if envelope.record_type == "token_usage_record" {
+            if let Ok(record) = serde_json::from_slice::<Value>(&line) {
+                let payload = &record["payload"];
+                if let Some(usage) = payload.get("usage") {
+                    if !statistics.response_usage_source {
+                        pending_turn.usage_baseline = TokenUsageBreakdown::default();
+                    }
+                    statistics.record_response_usage(
+                        payload.get("response_id").and_then(Value::as_str),
+                        TokenUsageBreakdown::from_rollout(usage),
+                    );
+                    if let Some(total) = payload.get("thread_token_usage") {
+                        pending_turn.usage = Some(total.clone());
+                    }
+                }
+            }
+            continue;
+        }
         if envelope.record_type == "event_msg" {
             if let Ok(record) = serde_json::from_slice::<Value>(&line) {
                 update_turn_metadata(&record, messages, pending_turn, statistics);
@@ -2653,26 +3317,55 @@ fn read_rollout_messages_from(
         if envelope.record_type != "response_item" {
             continue;
         }
-        let Some(raw_payload) = envelope.payload else {
+        let Some(header) = envelope.payload else {
             continue;
         };
-        let Ok(header) = serde_json::from_str::<RawPayloadHeader<'_>>(raw_payload.get()) else {
+        if header.payload_type == "agent_message" {
+            if let Some(path) = &pending_turn.agent_path {
+                if let Ok(record) = serde_json::from_slice::<Value>(&line) {
+                    if let Some(prompt) = parent_agent_prompt(&record, path) {
+                        if seen_ids.insert(format!("parent-prompt:{}", prompt["id"])) {
+                            Arc::make_mut(&mut pending_turn.parent_prompts).push(prompt);
+                        }
+                    }
+                }
+            }
             continue;
-        };
+        }
         if matches!(
             header.payload_type,
             "custom_tool_call_output" | "function_call_output"
         ) {
+            if header.payload_type == "function_call_output"
+                && header.namespace == Some("codex_app")
+                && header.name == Some("send_message_to_thread")
+                && !header
+                    .call_id
+                    .is_some_and(|id| tool_locations.contains_key(id))
+            {
+                if let Ok(record) = serde_json::from_slice::<Value>(&line) {
+                    if let Some(message) = received_delegation(&record, pending_turn, record_offset)
+                    {
+                        if message
+                            .id
+                            .as_ref()
+                            .is_none_or(|id| seen_ids.insert(id.clone()))
+                        {
+                            messages.push(message);
+                        }
+                        continue;
+                    }
+                }
+            }
             let Some(call_id) = header.call_id else {
                 continue;
             };
             append_tool_output(
                 call_id,
-                header
-                    .output
-                    .and_then(|output| serde_json::from_str::<Value>(output.get()).ok())
-                    .is_some_and(|output| value_contains_image(&output)),
+                envelope.timestamp.and_then(rollout_timestamp_seconds),
+                header.output.is_some_and(raw_output_contains_image),
                 RecordLocation {
+                    source: source.clone(),
                     offset: record_offset,
                     len: bytes,
                 },
@@ -2694,7 +3387,7 @@ fn read_rollout_messages_from(
         let Ok(record) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
-        append_rollout_record(record, messages, seen_ids, tool_locations);
+        append_rollout_record(record, messages, seen_ids, tool_locations, pending_turn);
     }
     Ok(processed_len)
 }
@@ -2709,6 +3402,8 @@ fn update_turn_metadata(
     match payload.get("type").and_then(Value::as_str) {
         Some("task_started") => {
             statistics.turns = statistics.turns.saturating_add(1);
+            pending.parent_turn_id = string_field(payload, "parent_turn_id");
+            pending.root_turn_id = string_field(payload, "root_turn_id");
             pending.message_start = messages.len();
             pending.turn_id = string_field(payload, "turn_id");
             pending.usage = None;
@@ -2723,7 +3418,9 @@ fn update_turn_metadata(
         }
         Some("token_count") => {
             if let Some(usage) = payload.pointer("/info/total_token_usage") {
-                pending.usage = Some(usage.clone());
+                if !statistics.response_usage_source {
+                    pending.usage = Some(usage.clone());
+                }
                 let usage = TokenUsageBreakdown::from_rollout(usage);
                 statistics.record_token_usage(usage);
             }
@@ -2743,6 +3440,8 @@ fn update_turn_metadata(
                 return;
             }
             messages.push(ThreadMessage {
+                tools_completed_at: None,
+                origin: Default::default(),
                 timestamp: string_field(record, "timestamp"),
                 id: item_id,
                 turn_id: string_field(payload, "turn_id").or_else(|| pending.turn_id.clone()),
@@ -2790,6 +3489,8 @@ fn update_turn_metadata(
                 message.content.push(marker);
             } else {
                 messages.push(ThreadMessage {
+                    tools_completed_at: None,
+                    origin: Default::default(),
                     timestamp: string_field(record, "timestamp"),
                     id: None,
                     turn_id: pending.turn_id.clone(),
@@ -2806,6 +3507,7 @@ fn update_turn_metadata(
 
 fn append_tool_output(
     call_id: &str,
+    completed_at: Option<u64>,
     has_image: bool,
     location: RecordLocation,
     messages: &mut [ThreadMessage],
@@ -2815,7 +3517,9 @@ fn append_tool_output(
     let Some(&(message_index, tool_start, tool_end)) = tool_locations.get(call_id) else {
         return;
     };
-    for tool in &mut messages[message_index].tools[tool_start..tool_end] {
+    let message = &mut messages[message_index];
+    message.tools_completed_at = message.tools_completed_at.max(completed_at);
+    for tool in &mut message.tools[tool_start..tool_end] {
         if tool.status == "running" {
             tool.status = "completed".to_owned();
         }
@@ -2831,6 +3535,14 @@ fn append_tool_output(
         }));
         tool_records.entry(tool.call_id.clone()).or_default().output = Some(location);
     }
+}
+
+// Every supported image representation contains a JSON object. Skip
+// allocating a Value for ordinary terminal text, including large command logs.
+fn raw_output_contains_image(output: &RawValue) -> bool {
+    let raw = output.get();
+    (raw.contains('{') || raw.contains(r"\u"))
+        && serde_json::from_str::<Value>(raw).is_ok_and(|value| value_contains_image(&value))
 }
 
 fn value_contains_image(value: &Value) -> bool {
@@ -2863,16 +3575,76 @@ fn value_contains_image(value: &Value) -> bool {
     contains(value, 0)
 }
 
-fn read_json_record(path: &Path, location: RecordLocation) -> Result<Value> {
-    let mut file =
-        File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    file.seek(SeekFrom::Start(location.offset))
-        .with_context(|| format!("failed to seek {}", path.display()))?;
-    let mut encoded = vec![0; location.len];
-    file.read_exact(&mut encoded)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    serde_json::from_slice(&encoded)
-        .with_context(|| format!("failed to parse indexed record in {}", path.display()))
+fn read_json_record(mut reader: impl Read, len: usize) -> Result<Value> {
+    let mut encoded = vec![0; len];
+    reader.read_exact(&mut encoded)?;
+    Ok(serde_json::from_slice(&encoded)?)
+}
+
+fn parent_agent_prompt(record: &Value, agent_path: &str) -> Option<Value> {
+    let payload = &record["payload"];
+    let (parent, _) = agent_path.rsplit_once('/')?;
+    if payload["author"].as_str()? != parent || payload["recipient"].as_str()? != agent_path {
+        return None;
+    }
+    let parts = payload["content"].as_array()?;
+    let text = parts
+        .iter()
+        .filter(|part| part["type"] == "input_text")
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("");
+    let (kind, body) = text
+        .strip_prefix("Message Type: ")
+        .and_then(|envelope| envelope.split_once("\nPayload:\n"))
+        .map(|(header, body)| (header.lines().next().unwrap_or("MESSAGE"), body))
+        .unwrap_or(("MESSAGE", text.as_str()));
+    let encrypted = parts.iter().any(|part| part["type"] == "encrypted_content");
+    Some(
+        json!({"id": payload["id"].as_str()?, "sender": parent, "kind": kind,
+        "timestamp": record["timestamp"], "text": body, "encrypted": encrypted}),
+    )
+}
+
+fn received_delegation(
+    record: &Value,
+    turn: &PendingTurnMetadata,
+    offset: u64,
+) -> Option<ThreadMessage> {
+    let p = &record["payload"];
+    let output = &p["output"];
+    let mut content = match output.as_str() {
+        Some(text) => vec![json!({"type":"input_text","text":text})],
+        None => output.as_array()?.clone(),
+    };
+    let source = content.iter_mut().find_map(|part| {
+        if part["type"] != "input_text" {
+            return None;
+        }
+        let (id, body) = crate::delegation::parse(part["text"].as_str()?)?;
+        let source = id.to_owned();
+        part["text"] = json!(body);
+        Some(source)
+    })?;
+    let id = string_field(p, "id")
+        .or_else(|| string_field(p, "call_id"))
+        .unwrap_or_else(|| format!("delegation-{offset}"));
+    Some(ThreadMessage {
+        tools_completed_at: None,
+        origin: crate::delegation::MessageOrigin {
+            source_thread_id: Some(source),
+            priority: None,
+            parent_turn_id: turn.parent_turn_id.clone(),
+            root_turn_id: turn.root_turn_id.clone(),
+        },
+        timestamp: string_field(record, "timestamp"),
+        id: Some(id),
+        turn_id: rollout_turn_id(record).or_else(|| turn.turn_id.clone()),
+        role: "user".into(),
+        phase: None,
+        content,
+        tools: Vec::new(),
+    })
 }
 
 fn append_rollout_record(
@@ -2880,6 +3652,7 @@ fn append_rollout_record(
     messages: &mut Vec<ThreadMessage>,
     seen_ids: &mut HashSet<String>,
     tool_locations: &mut HashMap<String, (usize, usize, usize)>,
+    turn: &PendingTurnMetadata,
 ) {
     if record.get("type").and_then(Value::as_str) != Some("response_item") {
         return;
@@ -2897,6 +3670,8 @@ fn append_rollout_record(
             .map(|_| messages.len() - 1)
             .unwrap_or_else(|| {
                 messages.push(ThreadMessage {
+                    tools_completed_at: None,
+                    origin: Default::default(),
                     timestamp: string_field(&record, "timestamp"),
                     id: None,
                     turn_id: rollout_turn_id(&record),
@@ -2963,13 +3738,38 @@ fn append_rollout_record(
     let Some(content) = payload.get("content").and_then(Value::as_array) else {
         return;
     };
+    let mut content = content.clone();
+    let mut origin = crate::delegation::MessageOrigin::default();
+    if role == "user" {
+        for item in &mut content {
+            if let Some(body) = item["text"].as_str()
+                .and_then(|text| text.strip_prefix(crate::delegation::TASK_NOTICE))
+            {
+                item["text"] = json!(body);
+                continue;
+            }
+            if let Some((source, text)) = item
+                .get("text")
+                .and_then(Value::as_str)
+                .and_then(crate::delegation::parse)
+            {
+                origin.source_thread_id = Some(source.to_owned());
+                origin.parent_turn_id = turn.parent_turn_id.clone();
+                origin.root_turn_id = turn.root_turn_id.clone();
+                item["text"] = json!(text);
+                break;
+            }
+        }
+    }
     messages.push(ThreadMessage {
+        tools_completed_at: None,
+        origin,
         timestamp: string_field(&record, "timestamp"),
         id,
         turn_id: rollout_turn_id(&record),
         role: role.to_owned(),
         phase: string_field(payload, "phase"),
-        content: content.clone(),
+        content,
         tools: Vec::new(),
     });
 }
@@ -3253,9 +4053,11 @@ fn read_thread_activity(
         .filter(|cached| cached.processed_len == file_len)
     {
         return Ok(ThreadActivity {
+            delegation: cached.delegation.clone(),
             file_len,
             updated_at_ms,
             active_turn_id: cached.active_turn_id.clone(),
+            active_turn_started_at_ms: cached.active_turn_started_at_ms,
             phase: activity_phase(&cached.active_turn_id, &cached.active_tools),
             active_tool: cached.active_tools.last().map(|(_, name)| name.clone()),
             active_tool_call_id: cached
@@ -3274,9 +4076,16 @@ fn read_thread_activity(
         });
     }
 
+    let cached = cached.filter(|_| !compressed(path));
+    let mut delegation = cached
+        .as_ref()
+        .filter(|c| c.processed_len <= file_len)
+        .map(|c| c.delegation.clone())
+        .unwrap_or_default();
     let (
         start,
         mut active_turn_id,
+        mut active_turn_started_at_ms,
         mut active_tools,
         mut total_usage,
         mut turn_usage_baseline,
@@ -3289,6 +4098,7 @@ fn read_thread_activity(
             (
                 cached.processed_len,
                 cached.active_turn_id,
+                cached.active_turn_started_at_ms,
                 cached.active_tools,
                 cached.total_usage,
                 cached.turn_usage_baseline,
@@ -3300,6 +4110,7 @@ fn read_thread_activity(
         .unwrap_or((
             0,
             None,
+            None,
             Vec::new(),
             None,
             TokenUsageBreakdown::default(),
@@ -3307,11 +4118,7 @@ fn read_thread_activity(
             None,
             None,
         ));
-    let mut file =
-        File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    file.seek(SeekFrom::Start(start))
-        .with_context(|| format!("failed to seek {}", path.display()))?;
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(rollout_reader(path, start)?);
     let mut processed_len = start;
     loop {
         let mut line = String::new();
@@ -3329,9 +4136,11 @@ fn read_thread_activity(
         let Ok(record) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        delegation.observe(&record);
         update_activity(
             &record,
             &mut active_turn_id,
+            &mut active_turn_started_at_ms,
             &mut active_tools,
             &mut total_usage,
             &mut turn_usage_baseline,
@@ -3344,8 +4153,10 @@ fn read_thread_activity(
         cache.insert(
             path.to_path_buf(),
             CachedActivity {
-                processed_len,
+                delegation: delegation.clone(),
+                processed_len: if compressed(path) { file_len } else { processed_len },
                 active_turn_id: active_turn_id.clone(),
+                active_turn_started_at_ms,
                 active_tools: active_tools.clone(),
                 total_usage,
                 turn_usage_baseline,
@@ -3356,6 +4167,7 @@ fn read_thread_activity(
         );
     }
     Ok(ThreadActivity {
+        delegation,
         file_len,
         updated_at_ms,
         phase: activity_phase(&active_turn_id, &active_tools),
@@ -3370,6 +4182,7 @@ fn read_thread_activity(
         model,
         reasoning_effort,
         active_turn_id,
+        active_turn_started_at_ms,
     })
 }
 
@@ -3388,6 +4201,7 @@ fn activity_phase(
 fn update_activity(
     record: &Value,
     active_turn_id: &mut Option<String>,
+    active_turn_started_at_ms: &mut Option<u64>,
     active_tools: &mut Vec<(String, String)>,
     total_usage: &mut Option<TokenUsageBreakdown>,
     turn_usage_baseline: &mut TokenUsageBreakdown,
@@ -3413,6 +4227,8 @@ fn update_activity(
             .or_else(|| payload.get("id"))
             .and_then(Value::as_str);
         match payload_type {
+            // A committed input starts another model step within the same turn.
+            Some("message") if payload["role"] == "user" => active_tools.clear(),
             Some("custom_tool_call" | "function_call") => {
                 if let Some(call_id) = call_id {
                     active_tools.retain(|(existing, _)| existing != call_id);
@@ -3444,6 +4260,19 @@ fn update_activity(
     match event_type {
         Some("task_started") => {
             *active_turn_id = turn_id.map(str::to_owned);
+            *active_turn_started_at_ms = record
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .and_then(|timestamp| {
+                    time::OffsetDateTime::parse(
+                        timestamp,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .ok()
+                })
+                .and_then(|timestamp| {
+                    u64::try_from(timestamp.unix_timestamp_nanos() / 1_000_000).ok()
+                });
             active_tools.clear();
             *turn_usage_baseline = total_usage.unwrap_or_default();
         }
@@ -3460,6 +4289,7 @@ fn update_activity(
             if turn_id.is_none() || turn_id == active_turn_id.as_deref() =>
         {
             *active_turn_id = None;
+            *active_turn_started_at_ms = None;
             active_tools.clear();
         }
         _ => {}
@@ -3494,6 +4324,7 @@ fn first_user_message_title(record: &Value) -> Option<String> {
 }
 
 fn real_user_text(text: &str) -> Option<&str> {
+    let text = text.strip_prefix(crate::delegation::TASK_NOTICE).unwrap_or(text);
     let trimmed = text.trim();
     if trimmed.starts_with("# Files mentioned by the user:") {
         return text
@@ -3546,6 +4377,124 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn thread_usage_deduplicates_new_and_legacy_records_and_filters_time() {
+        let fixture = Fixture::new();
+        fixture.write_rollout("rollout-thread-usage.jsonl", &[
+            r#"{"type":"session_meta","payload":{"id":"thread-usage","cwd":"/tmp/project"}}"#,
+            r#"{"type":"turn_context","payload":{"turn_id":"turn-a","model":"gpt-6-luna","effort":"medium"}}"#,
+            r#"{"timestamp":"2026-08-30T00:00:01Z","type":"token_usage_record","payload":{"turn_id":"turn-a","response_id":"r1","thread_token_usage":{"total_tokens":100,"input_tokens":80,"output_tokens":20}}}"#,
+            r#"{"timestamp":"2026-08-30T00:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":100,"input_tokens":80,"output_tokens":20}}}}"#,
+            r#"{"timestamp":"2026-08-30T00:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":130,"input_tokens":105,"output_tokens":25}}}}"#,
+            r#"{"type":"turn_context","payload":{"turn_id":"turn-b","model":"gpt-6.1-sol","effort":"high"}}"#,
+            r#"{"timestamp":"2026-08-30T00:00:03Z","type":"token_usage_record","payload":{"turn_id":"turn-b","response_id":"r2","thread_token_usage":{"total_tokens":180,"input_tokens":145,"output_tokens":35}}}"#,
+            r#"{"timestamp":"2026-08-30T00:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":180,"input_tokens":145,"output_tokens":35}}}}"#,
+        ]);
+        let store = SessionStore::new(fixture.path.clone());
+        let usage = store
+            .thread_usage(
+                "thread-usage",
+                Some("2026-08-30T00:00:02Z"),
+                Some("2026-08-30T00:00:04Z"),
+                0,
+                1,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(usage["current"]["total_tokens"], 180);
+        assert_eq!(usage["selected"]["total_tokens"], 80);
+        assert_eq!(usage["records_total"], 1);
+        assert_eq!(usage["records"][0]["response_id"], "r2");
+        assert!(usage["model_effort_usage"].get("gpt-6-luna").is_none());
+        assert_eq!(
+            usage["model_effort_usage"]["gpt-6.1-sol"]["high"]["total_tokens"],
+            80
+        );
+        assert_eq!(usage["has_more"], false);
+        let second_page = store
+            .thread_usage(
+                "thread-usage",
+                Some("2026-08-30T00:00:02Z"),
+                Some("2026-08-30T00:00:04Z"),
+                1,
+                1,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(second_page["records"].as_array().unwrap().len(), 0);
+        assert_eq!(second_page["selected"]["total_tokens"], 80);
+        assert_eq!(second_page["has_more"], false);
+        assert!(store
+            .thread_usage(
+                "thread-usage",
+                Some("2026-08-30T00:00:04Z"),
+                Some("2026-08-30T00:00:02Z"),
+                0,
+                1
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn thread_usage_ignores_offset_legacy_counters_and_deduplicates_responses() {
+        let fixture = Fixture::new();
+        fixture.write_rollout("rollout-offset-usage.jsonl", &[
+            r#"{"type":"session_meta","payload":{"id":"offset-usage","cwd":"/tmp/project"}}"#,
+            r#"{"type":"turn_context","payload":{"turn_id":"turn-a","model":"gpt-6-luna","effort":"medium"}}"#,
+            r#"{"timestamp":"2026-08-30T00:00:01Z","type":"token_usage_record","payload":{"turn_id":"turn-a","response_id":"r1","usage":{"total_tokens":100,"input_tokens":80,"output_tokens":20},"thread_token_usage":{"total_tokens":100,"input_tokens":80,"output_tokens":20}}}"#,
+            r#"{"timestamp":"2026-08-30T00:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":90}}}}"#,
+            r#"{"timestamp":"2026-08-30T00:00:02Z","type":"token_usage_record","payload":{"turn_id":"turn-a","response_id":"r2","usage":{"total_tokens":50,"input_tokens":40,"output_tokens":10},"thread_token_usage":{"total_tokens":150,"input_tokens":120,"output_tokens":30}}}"#,
+            r#"{"timestamp":"2026-08-30T00:00:02Z","type":"token_usage_record","payload":{"turn_id":"turn-a","response_id":"r2","usage":{"total_tokens":50,"input_tokens":40,"output_tokens":10},"thread_token_usage":{"total_tokens":150,"input_tokens":120,"output_tokens":30}}}"#,
+            r#"{"timestamp":"2026-08-30T00:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":140}}}}"#,
+        ]);
+        let usage = SessionStore::new(fixture.path.clone())
+            .thread_usage("offset-usage", None, None, 0, 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(usage["current"]["total_tokens"], 150);
+        assert_eq!(
+            usage["model_effort_usage"]["gpt-6-luna"]["medium"]["total_tokens"],
+            150
+        );
+        assert_eq!(usage["records_total"], 2);
+        assert_eq!(usage["current_source"], "token_usage_record.usage");
+    }
+
+    #[test]
+    fn thread_statistics_uses_response_usage_once_after_legacy_events() {
+        let mut statistics = ThreadStatistics {
+            active_model: Some("gpt-6-luna".to_owned()),
+            active_effort: Some("medium".to_owned()),
+            ..ThreadStatistics::default()
+        };
+        statistics.record_token_usage(TokenUsageBreakdown {
+            total_tokens: 90,
+            ..Default::default()
+        });
+        let usage = TokenUsageBreakdown {
+            total_tokens: 100,
+            ..Default::default()
+        };
+        statistics.record_response_usage(Some("r1"), usage);
+        statistics.record_token_usage(TokenUsageBreakdown {
+            total_tokens: 90,
+            ..Default::default()
+        });
+        statistics.record_response_usage(Some("r1"), usage);
+        statistics.record_response_usage(
+            Some("r2"),
+            TokenUsageBreakdown {
+                total_tokens: 50,
+                ..Default::default()
+            },
+        );
+        assert_eq!(statistics.total_tokens, 150);
+        assert_eq!(
+            statistics.model_effort_usage["gpt-6-luna"]["medium"].total_tokens,
+            150
+        );
+    }
 
     #[test]
     fn session_statistics_attribute_token_deltas_to_each_model() {
@@ -3702,6 +4651,8 @@ mod tests {
             &mut statistics,
         );
         messages.push(ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
             timestamp: None,
             id: Some("answer".to_owned()),
             turn_id: Some("turn-1".to_owned()),
@@ -3742,8 +4693,48 @@ mod tests {
     }
 
     #[test]
+    fn parent_progress_follows_the_child_without_a_parent_wait() {
+        let fixture = Fixture::new();
+        let path = fixture.write_rollout("rollout-parent.jsonl", &[
+            r#"{"type":"session_meta","payload":{"id":"parent","cwd":"/tmp/project"}}"#,
+            r#"{"timestamp":"2026-08-30T01:00:01Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"SubAgentActivity","kind":"interacted","id":"event1","agent_thread_id":"worker","agent_path":"/root/worker"}}}"#,
+        ]);
+        let child = fixture.write_rollout("rollout-worker.jsonl", &[
+            r#"{"type":"session_meta","payload":{"id":"worker","cwd":"/tmp/project","agent_path":"/root/worker","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent"}}}}}"#,
+            r#"{"type":"session_meta","payload":{"id":"parent","cwd":"/tmp/project","source":"vscode"}}"#,
+            r#"{"timestamp":"2026-08-30T01:00:02Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}"#,
+            r#"{"timestamp":"2026-08-30T01:00:03Z","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"shell","input":"await tools.write_stdin({session_id:1,chars:\"\"})"}}"#,
+        ]);
+        let store = SessionStore::new(fixture.path.clone());
+        let parent = read_thread_activity(&path, &store.activity_cache).unwrap();
+        let agents = store.subagent_progress(&parent);
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].status, "running");
+        assert_eq!(agents[0].tool.as_deref(), Some("terminal_wait"));
+        assert!(agents[0].tool_running);
+        writeln!(OpenOptions::new().append(true).open(child).unwrap(), "{}", json!({
+            "type":"event_msg","timestamp":"2026-08-30T01:00:04Z","payload":{"type":"task_complete","turn_id":"t"}
+        })).unwrap();
+        assert_eq!(store.subagent_progress(&parent)[0].status, "completed");
+    }
+
+    #[test]
+    fn committed_steer_retires_tools_without_ending_turn() {
+        let mut turn = Some("same-turn".to_owned());
+        let mut tools = vec![("old".to_owned(), "exec_command".to_owned())];
+        update_activity(
+            &json!({"type":"response_item","payload":{"type":"message","role":"user"}}),
+            &mut turn, &mut None, &mut tools, &mut None, &mut TokenUsageBreakdown::default(),
+            &mut None, &mut None, &mut None,
+        );
+        assert_eq!(turn.as_deref(), Some("same-turn"));
+        assert!(tools.is_empty());
+    }
+
+    #[test]
     fn activity_recovers_live_turn_and_thread_token_usage() {
         let mut active_turn_id = None;
+        let mut active_turn_started_at_ms = None;
         let mut active_tools = Vec::new();
         let mut total_usage = None;
         let mut baseline = TokenUsageBreakdown::default();
@@ -3755,6 +4746,7 @@ mod tests {
                 update_activity(
                     &record,
                     &mut active_turn_id,
+                    &mut active_turn_started_at_ms,
                     &mut active_tools,
                     &mut total_usage,
                     &mut baseline,
@@ -3769,7 +4761,9 @@ mod tests {
                     "model_context_window":258400
                 }}}),
             );
-            apply(json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-2"}}));
+            apply(
+                json!({"timestamp":"2026-08-30T01:00:02Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-2"}}),
+            );
             apply(json!({"type":"response_item","payload":{
                 "type":"custom_tool_call","call_id":"call-live","name":"exec_command"
             }}));
@@ -3782,6 +4776,7 @@ mod tests {
         }
 
         assert_eq!(active_turn_id.as_deref(), Some("turn-2"));
+        assert_eq!(active_turn_started_at_ms, Some(1_788_051_602_000));
         assert_eq!(
             active_tools.last(),
             Some(&("call-live".to_owned(), "exec_command".to_owned()))
@@ -3880,6 +4875,141 @@ mod tests {
     }
 
     #[test]
+    fn parent_prompts_survive_incremental_reads_and_exclude_other_agents() {
+        let fixture = Fixture::new();
+        let store = SessionStore::new(fixture.path.clone());
+        let path = fixture.write_rollout("child.jsonl", &[
+            r#"{"type":"session_meta","payload":{"source":{"subagent":{"thread_spawn":{"agent_path":"/root/worker"}}}}}"#,
+        ]);
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let incoming = |id, author, content: Value| json!({"type":"response_item","payload":{
+            "type":"agent_message","id":id,"author":author,"recipient":"/root/worker","content":content
+        }});
+        let text = json!([{"type":"input_text","text":"Message Type: NEW_TASK\nSender: /root\nPayload:\nfirst\nsecond"}]);
+        let task = incoming("initial", "/root", text.clone());
+        writeln!(file, "{task}").unwrap();
+        writeln!(file, "{}", incoming("sibling", "/root/other", text)).unwrap();
+        let (_, initial) = store.messages_for_path_profiled(&path).unwrap();
+        assert_eq!(initial.parent_prompts.len(), 1);
+        assert_eq!(initial.parent_prompts[0]["text"], "first\nsecond");
+        assert_eq!(initial.parent_prompts[0]["kind"], "NEW_TASK");
+
+        writeln!(file, "{task}").unwrap();
+        let followup = incoming("next", "/root", json!([
+            {"type":"input_text","text":"Message Type: MESSAGE\nPayload:\n"},
+            {"type":"encrypted_content","encrypted_content":"opaque test fixture"}
+        ]));
+        writeln!(file, "{followup}").unwrap();
+        for expected_cache in ["incremental", "memory_hit"] {
+            let (_, updated) = store.messages_for_path_profiled(&path).unwrap();
+            assert_eq!(updated.cache, expected_cache);
+            assert_eq!(updated.parent_prompts.len(), 2);
+            let prompt = &updated.parent_prompts[1];
+            assert_eq!(prompt["encrypted"], true);
+            assert_eq!(prompt["text"], "");
+            assert!(!prompt.to_string().contains("opaque"));
+        }
+    }
+
+    #[test]
+    fn delegation_native_and_text_history_survive_incremental_reads() {
+        let fixture = Fixture::new();
+        let store = SessionStore::new(fixture.path.clone());
+        let source = "00000000-0000-4000-8000-000000000001";
+        let wire = crate::delegation::envelope(source, "a < b & c");
+        let native = json!({"type":"response_item","payload":{"type":"function_call_output","namespace":"codex_app","name":"send_message_to_thread","output":wire,"id":"delivery"}});
+        let path = fixture.write_rollout("delivered.jsonl",&[
+            &json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn","root_turn_id":"root","parent_turn_id":"parent"}}).to_string(),
+            &native.to_string(),
+        ]);
+        let first = store.messages_for_path(&path).unwrap();
+        assert_eq!(first.len(), 1);
+        let m = &first[0];
+        assert_eq!(m.origin.source_thread_id.as_deref(), Some(source));
+        assert_eq!(m.origin.parent_turn_id.as_deref(), Some("parent"));
+        assert_eq!(m.origin.root_turn_id.as_deref(), Some("root"));
+        assert_eq!(m.turn_id.as_deref(), Some("turn"));
+        assert_eq!(m.content[0]["text"], "a < b & c");
+        let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(writer, "{native}").unwrap();
+        let mut other = native.clone();
+        other["payload"]["id"] = json!("ignored");
+        other["payload"]["namespace"] = json!("other");
+        writeln!(writer, "{other}").unwrap();
+        writeln!(writer,"{}",json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":wire}]}})).unwrap();
+        let messages = store.messages_for_path(&path).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].origin, m.origin);
+        assert_eq!(messages[1].content[0]["text"], "a < b & c");
+    }
+
+    #[test]
+    fn fork_reads_only_inherited_prefix_and_appends_child_once() {
+        let fixture = Fixture::new();
+        let parent = fixture.write_rollout("rollout-parent.jsonl", &[
+            r#"{"ordinal":0,"type":"session_meta","payload":{"id":"parent","cwd":"/tmp/project","source":"vscode"}}"#,
+            r#"{"ordinal":1,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"before"}]}}"#,
+            r#"{"ordinal":2,"type":"response_item","payload":{"type":"function_call","call_id":"call","name":"exec_command","arguments":"{}"}}"#,
+            r#"{"ordinal":3,"type":"response_item","payload":{"type":"function_call_output","call_id":"call","output":"ok"}}"#,
+            r#"{"ordinal":4,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"excluded"}]}}"#,
+        ]);
+        let bytes = fs::read(&parent).unwrap();
+        fs::write(parent.with_extension("jsonl.zst"), zstd::encode_all(&bytes[..], 1).unwrap()).unwrap();
+        fs::remove_file(parent).unwrap();
+        let child = fixture.write_rollout("rollout-child.jsonl", &[
+            r#"{"ordinal":4,"type":"session_meta","payload":{"id":"child","cwd":"/tmp/project","source":"vscode","history_base":{"thread_id":"parent","end_ordinal_exclusive":4}}}"#,
+            r#"{"ordinal":5,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"child"}]}}"#,
+        ]);
+        let store = SessionStore::new(fixture.path.clone());
+        let snapshot = store.read_thread("child").unwrap().unwrap();
+        assert_eq!(snapshot.messages.len(), 3);
+        assert_eq!(snapshot.messages[1].tools[0].output, Some(json!("ok")));
+        let mut file = fs::OpenOptions::new().append(true).open(child).unwrap();
+        std::io::Write::write_all(&mut file, br#"{"ordinal":6,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}}
+"#).unwrap();
+        let (_, page, _) = store.read_message_page_profiled("child", None, 2).unwrap().unwrap();
+        assert_eq!((page.total, page.start), (4, 2));
+        assert_eq!(page.messages[1].role, "assistant");
+    }
+
+    #[test]
+    fn compressed_history_is_read_only_and_yields_to_resumed_rollout() {
+        let fixture = Fixture::new();
+        let plain = fixture.write_rollout("rollout-cold.jsonl", &[
+            r#"{"type":"session_meta","payload":{"id":"cold","cwd":"/tmp/project","source":"vscode"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"test"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"function_call","call_id":"call","name":"exec_command","arguments":"{}"}}"#,
+            r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"call","output":"ok"}}"#,
+        ]);
+        let bytes = fs::read(&plain).unwrap();
+        let packed = plain.with_extension("jsonl.zst");
+        fs::write(&packed, zstd::encode_all(&bytes[..], 1).unwrap()).unwrap();
+        fs::remove_file(&plain).unwrap();
+        let store = SessionStore::new(fixture.path.clone());
+        assert_eq!(store.list_threads(false).unwrap().len(), 1);
+        let thread = store.read_thread("cold").unwrap().unwrap();
+        assert_eq!(thread.thread.rollout_path, packed);
+        assert!(ProjectThreadSummary::from(thread.thread).compressed);
+        assert_eq!(thread.messages[0].role, "user");
+        assert_eq!(thread.messages.last().unwrap().tools[0].output, Some(json!("ok")));
+        assert!(store.thread_activity("cold").unwrap().unwrap().active_turn_id.is_none());
+        assert!(!plain.exists());
+        fs::write(&plain, bytes).unwrap();
+        let resumed = store.find_thread("cold").unwrap().unwrap();
+        assert_eq!(resumed.rollout_path, plain);
+        assert!(!ProjectThreadSummary::from(resumed).compressed);
+        assert_eq!(store.scan_threads().unwrap().len(), 1);
+        fs::remove_file(&plain).unwrap();
+        assert_eq!(store.find_thread("cold").unwrap().unwrap().rollout_path, packed);
+        let archive = fixture.path.join("archived_sessions");
+        fs::create_dir_all(&archive).unwrap();
+        fs::rename(packed, archive.join("rollout-cold.jsonl.zst")).unwrap();
+        let fresh = SessionStore::new(fixture.path.clone());
+        assert!(fresh.list_threads(false).unwrap().is_empty());
+        assert!(fresh.list_threads(true).unwrap()[0].archived);
+    }
+
+    #[test]
     fn reads_titles_and_user_assistant_messages_without_internal_records() {
         let fixture = Fixture::new();
         fixture.write_rollout(
@@ -3972,6 +5102,70 @@ mod tests {
         let thread = store.find_thread("thread-direct").unwrap().unwrap();
         assert_eq!(thread.id, "thread-direct");
         assert!(store.summary_cache.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn derived_rollout_with_parent_id_does_not_replace_primary_thread() {
+        let fixture = Fixture::new();
+        let primary = fixture.write_rollout(
+            "rollout-2026-11-12T19-08-42-thread-parent.jsonl",
+            &[
+                r#"{"type":"session_meta","payload":{"id":"thread-parent","cwd":"/tmp/project"}}"#,
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"text":"original"}]}}"#,
+            ],
+        );
+        let derived = fixture.write_rollout(
+            "rollout-2026-11-20T12-08-49-thread-parent_thread-child.jsonl",
+            &[r#"{"type":"session_meta","payload":{"id":"thread-parent","cwd":"/tmp/project"}}"#],
+        );
+        let store = SessionStore::new(fixture.path.clone());
+        let listed = store.list_threads(false).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].rollout_path, primary);
+        let (summary, page) = store
+            .read_message_page("thread-parent", None, 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.rollout_path, primary);
+        assert_eq!(page.total, 1);
+
+        let cold_store = SessionStore::new(fixture.path.clone());
+        assert_eq!(
+            cold_store
+                .find_thread("thread-parent")
+                .unwrap()
+                .unwrap()
+                .rollout_path,
+            primary
+        );
+
+        let db = rusqlite::Connection::open(fixture.path.join("state_5.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)")
+            .unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES (?1, ?2)",
+            ["thread-parent", derived.to_str().unwrap()],
+        )
+        .unwrap();
+        store.invalidate_history_cache(&primary);
+        assert_eq!(
+            store
+                .find_thread("thread-parent")
+                .unwrap()
+                .unwrap()
+                .rollout_path,
+            derived
+        );
+        assert_eq!(store.list_threads(false).unwrap()[0].rollout_path, derived);
+        assert_eq!(
+            store
+                .read_message_page("thread-parent", None, 10)
+                .unwrap()
+                .unwrap()
+                .1
+                .total,
+            0
+        );
     }
 
     #[test]
@@ -4740,6 +5934,8 @@ mod tests {
         };
         let mut messages = vec![
             ThreadMessage {
+                tools_completed_at: None,
+                origin: Default::default(),
                 timestamp: None,
                 id: Some("old".into()),
                 turn_id: Some("turn-1".into()),
@@ -4752,6 +5948,8 @@ mod tests {
                 ],
             },
             ThreadMessage {
+                tools_completed_at: None,
+                origin: Default::default(),
                 timestamp: None,
                 id: Some("new".into()),
                 turn_id: Some("turn-2".into()),
@@ -4991,6 +6189,7 @@ mod tests {
             .read_message_page("thread-lazy-tools", None, 30)
             .unwrap()
             .unwrap();
+        assert_eq!(page.messages[0].tools_completed_at, rollout_timestamp_seconds("2026-08-30T01:00:03Z"));
         assert_eq!(page.messages[0].tools[0].status, "completed");
         assert_eq!(
             page.messages[0].tools[0].output.as_ref().unwrap()["_codex_bridge_lazy"],
@@ -5019,6 +6218,18 @@ text(await tools.web__run({search_query:[{q:"Codex app-server"}],response_length
         assert_eq!(tools[1].input["query"], "Codex app-server");
         assert_eq!(tools[0].call_id, "call-wrapper:0");
         assert_eq!(tools[1].call_id, "call-wrapper:1");
+    }
+
+    #[test]
+    fn image_index_recognizes_encoded_objects_and_skips_plain_text() {
+        for (raw, image) in [
+            (r#""plain output""#, false),
+            (r#"[{"image_url":"data:image/png;base64,AA=="}]"#, true),
+            (r#""\u007b\"type\":\"image\",\"data\":\"AA==\"}""#, true),
+        ] {
+            let output: &RawValue = serde_json::from_str(raw).unwrap();
+            assert_eq!(raw_output_contains_image(output), image);
+        }
     }
 
     #[test]
@@ -5096,6 +6307,11 @@ text(await tools.web__run({search_query:[{q:"Codex app-server"}],response_length
             .read_subagent_message_page_profiled("thread-guardian", None, 30)
             .unwrap()
             .unwrap();
+        assert!(store.read_message("thread-guardian", 0).unwrap().is_some());
+        assert!(store
+            .read_message_content("thread-guardian", 0, 0, None)
+            .unwrap()
+            .is_some());
         assert_eq!(subagent.id, "thread-guardian");
         assert_eq!(page.messages.len(), 1);
         assert!(store

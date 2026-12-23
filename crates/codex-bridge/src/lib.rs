@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 mod app_server_schema;
+pub mod delegation;
 mod host_executor;
 mod sessions;
 mod write_backend;
@@ -27,13 +28,62 @@ pub use write_backend::{
     StartedTurnReceipt, ThreadWriterState, APP_SERVER_SOCKET_ENV, CODEX_BIN_ENV,
 };
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalMode {
+    AutoReview,
+    FullAccess,
+}
+
+impl ApprovalMode {
+    pub fn settings(self, thread_id: &str) -> serde_json::Value {
+        let (profile, policy, reviewer) = match self {
+            Self::AutoReview => (":workspace", "on-request", "auto_review"),
+            Self::FullAccess => (":danger-full-access", "never", "user"),
+        };
+        serde_json::json!({"threadId": thread_id, "permissions": profile,
+            "approvalPolicy": policy, "approvalsReviewer": reviewer})
+    }
+
+    pub fn from_settings(value: &serde_json::Value) -> Option<Self> {
+        let profile = value.pointer("/activePermissionProfile/id")?.as_str()?;
+        match (profile, value["approvalPolicy"].as_str()?, value["approvalsReviewer"].as_str()?) {
+            (":workspace", "on-request", "auto_review" | "guardian_subagent") => Some(Self::AutoReview),
+            (":danger-full-access", "never", _) => Some(Self::FullAccess),
+            _ => None,
+        }
+    }
+}
+
 pub const PROTOCOL_VERSION: u32 = 44;
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PinLayout {
+    pub hide_pinned: bool,
+    pub show_projects: bool,
+    pub show_scheduled: bool,
+    pub show_priority: bool,
+    pub show_unread: bool,
+    pub pinned_projects: Vec<PathBuf>,
+}
+
 pub const SOCKET_ENV: &str = "CODEX_BRIDGE_SOCKET";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Request {
     TokenUsageWindows,
+    ThreadUsage {
+        thread_id: String,
+        #[serde(default)]
+        from: Option<String>,
+        #[serde(default)]
+        to: Option<String>,
+        #[serde(default)]
+        offset: u32,
+        #[serde(default = "default_thread_usage_limit")]
+        limit: u32,
+    },
     WeeklyUsageHistory,
     Ls {
         limit: u32,
@@ -102,6 +152,9 @@ pub enum Request {
     ThreadGoalGet {
         thread_id: String,
     },
+    ThreadGoalClear {
+        thread_id: String,
+    },
     ThreadGoalSet {
         thread_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,6 +191,8 @@ pub enum Request {
         worktree: bool,
     },
     ThreadForkStart {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<bool>,
         thread_id: String,
         last_turn_id: String,
     },
@@ -160,6 +215,10 @@ pub enum Request {
         thread_id: String,
         turn_id: String,
     },
+    ThreadApprovalMode {
+        thread_id: String,
+        mode: Option<ApprovalMode>,
+    },
     ThreadSettingsUpdate {
         thread_id: String,
         model: String,
@@ -181,6 +240,10 @@ pub enum Request {
     },
     ManagedAppServerRestart,
     ThreadPins,
+    ThreadPriority,
+    ThreadMarkRead { thread_id: String, revision: String },
+    ProjectPin { project_path: PathBuf, pinned: bool },
+    PinLayoutSet { layout: PinLayout },
     ThreadPin {
         thread_id: String,
         pinned: bool,
@@ -199,6 +262,8 @@ pub enum Request {
     },
     Tail,
     Send {
+        #[serde(flatten)]
+        origin: delegation::MessageOrigin,
         thread_id: Option<String>,
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -217,7 +282,20 @@ pub enum Request {
         text: String,
         submission_id: String,
     },
+    PromptRerun {
+        thread_id: String,
+        turn_id: String,
+        text: String,
+        submission_id: String,
+    },
+    ThreadLastError {
+        thread_id: String,
+    },
     Steer {
+        #[serde(default)]
+        keep_task: bool,
+        #[serde(flatten)]
+        origin: delegation::MessageOrigin,
         thread_id: Option<String>,
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -227,6 +305,10 @@ pub enum Request {
     },
     AsyncQuestions {
         thread_id: String,
+    },
+    AsyncQuestionDismiss {
+        thread_id: String,
+        item_id: String,
     },
     AsyncQuestionReply {
         thread_id: String,
@@ -239,6 +321,9 @@ pub enum Request {
         thread_id: String,
         audio: RealtimeAudioChunk,
     },
+    AudioBackendSelect {
+        backend: String,
+    },
     Scroll {
         direction: Option<ScrollDirection>,
         pixels: Option<i64>,
@@ -249,10 +334,45 @@ pub enum Request {
     PendingMessages {
         thread_id: Option<String>,
     },
+    UnifiedStatus,
+    UnifiedTasks,
+    UnifiedOpen {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workdir: Option<PathBuf>,
+    },
+    UnifiedEnable {
+        enabled: bool,
+    },
+    UnifiedInbox {
+        thread_id: String,
+        #[serde(default)]
+        limit: u32,
+    },
+    UnifiedNotify {
+        thread_id: String,
+        reason: String,
+        message: String,
+    },
+    UnifiedReply {
+        thread_id: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        update_id: Option<i64>,
+    },
     PendingMessageDelete {
         id: String,
         thread_id: String,
+        #[serde(default)]
+        discard: bool,
     },
+    DraftSave {
+        thread_id: String,
+        submission_id: String,
+        text: String,
+        #[serde(default)]
+        attachments: Vec<ComposerAttachment>,
+    },
+    DraftSend { thread_id: String, id: String },
     PendingMessagesMerge {
         id: String,
         thread_id: String,
@@ -283,9 +403,16 @@ pub enum Request {
     },
 }
 
+fn default_thread_usage_limit() -> u32 {
+    100
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ComposerAttachment {
+    UploadedImage {
+        id: String,
+    },
     Image {
         url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -318,6 +445,7 @@ impl Request {
     pub fn name(&self) -> &'static str {
         match self {
             Self::TokenUsageWindows => "token_usage_windows",
+            Self::ThreadUsage { .. } => "thread_usage",
             Self::WeeklyUsageHistory => "weekly_usage_history",
             Self::Ls { .. } => "ls",
             Self::Projects { .. } => "projects",
@@ -336,6 +464,7 @@ impl Request {
             Self::ThreadWriterAcquire { .. } => "thread_writer_acquire",
             Self::ComposerStatus { .. } => "composer_status",
             Self::ThreadGoalGet { .. } => "thread_goal_get",
+            Self::ThreadGoalClear { .. } => "thread_goal_clear",
             Self::ThreadGoalSet { .. } => "thread_goal_set",
             Self::ComposerOptions => "composer_options",
             Self::SkillsList { .. } => "skills_list",
@@ -349,12 +478,17 @@ impl Request {
             Self::TemporaryThreadCreate { .. } => "temporary_thread_create",
             Self::TemporaryTurnStart { .. } => "temporary_turn_start",
             Self::TemporaryTurnInterrupt { .. } => "temporary_turn_interrupt",
+            Self::ThreadApprovalMode { .. } => "thread_approval_mode",
             Self::ThreadSettingsUpdate { .. } => "thread_settings_update",
             Self::ThreadCwdUpdate { .. } => "thread_cwd_update",
             Self::ThreadRename { .. } => "thread_rename",
             Self::ThreadArchive { .. } => "thread_archive",
             Self::ThreadRepairOrdinals { .. } => "thread_repair_ordinals",
             Self::ManagedAppServerRestart => "managed_app_server_restart",
+            Self::PinLayoutSet { .. } => "pin_layout_set",
+            Self::ThreadMarkRead { .. } => "thread_mark_read",
+            Self::ProjectPin { .. } => "project_pin",
+            Self::ThreadPriority => "thread_priority",
             Self::ThreadPins => "thread_pins",
             Self::ThreadPin { .. } => "thread_pin",
             Self::WorkspaceDiff { .. } => "workspace_diff",
@@ -366,14 +500,27 @@ impl Request {
             Self::Send { .. } => "send",
             Self::InterruptedTurnEdit { .. } => "interrupted_turn_edit",
             Self::InterruptedTurnRetry { .. } => "interrupted_turn_retry",
+            Self::PromptRerun { .. } => "prompt_rerun",
+            Self::ThreadLastError { .. } => "thread_last_error",
             Self::Steer { .. } => "steer",
             Self::AsyncQuestions { .. } => "async_questions",
+            Self::AsyncQuestionDismiss { .. } => "async_question_dismiss",
             Self::AsyncQuestionReply { .. } => "async_question_reply",
             Self::AudioTranscribe { .. } => "audio_transcribe",
+            Self::AudioBackendSelect { .. } => "audio_backend_select",
             Self::Scroll { .. } => "scroll",
             Self::Pending => "pending",
             Self::PendingMessages { .. } => "pending_messages",
+            Self::UnifiedStatus => "unified_status",
+            Self::UnifiedTasks => "unified_tasks",
+            Self::UnifiedOpen { .. } => "unified_open",
+            Self::UnifiedEnable { .. } => "unified_enable",
+            Self::UnifiedInbox { .. } => "unified_inbox",
+            Self::UnifiedNotify { .. } => "unified_notify",
+            Self::UnifiedReply { .. } => "unified_reply",
             Self::PendingMessageDelete { .. } => "pending_message_delete",
+            Self::DraftSave { .. } => "draft_save",
+            Self::DraftSend { .. } => "draft_send",
             Self::PendingMessagesMerge { .. } => "pending_messages_merge",
             Self::PendingMessageStart { .. } => "pending_message_start",
             Self::Approve { .. } => "approve",
@@ -673,6 +820,7 @@ mod tests {
         assert_eq!(fork["worktree"], false);
         assert_eq!(
             serde_json::to_value(Request::ThreadForkStart {
+                worktree: None,
                 thread_id: "thread-1".into(),
                 last_turn_id: "turn-7".into(),
             })
@@ -751,6 +899,7 @@ mod tests {
     #[test]
     fn write_requests_carry_optional_thread_targets() {
         let request = Request::Send {
+            origin: Default::default(),
             thread_id: Some("thread-1".into()),
             text: "continue".into(),
             submission_id: Some("web-1".into()),
@@ -784,6 +933,20 @@ mod tests {
     }
 
     #[test]
+    fn audio_backend_selection_uses_typed_command() {
+        let request = Request::AudioBackendSelect {
+            backend: "whisper_cpp".into(),
+        };
+        let json = serde_json::to_value(request).unwrap();
+        assert_eq!(json["command"], "audio_backend_select");
+        assert_eq!(json["backend"], "whisper_cpp");
+        assert_eq!(
+            serde_json::from_value::<Request>(json).unwrap().name(),
+            "audio_backend_select"
+        );
+    }
+
+    #[test]
     fn host_exec_request_uses_an_argv_array_without_a_shell_string() {
         let request = Request::HostExec {
             thread_id: Some("thread-1".into()),
@@ -814,6 +977,7 @@ mod tests {
         let request = Request::PendingMessageDelete {
             id: "bridge-1".into(),
             thread_id: "thread-1".into(),
+            discard: false,
         };
         let json = serde_json::to_value(request).unwrap();
         assert_eq!(json["command"], "pending_message_delete");

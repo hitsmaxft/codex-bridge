@@ -80,12 +80,80 @@
                 <path d="M3 12a9 9 0 1 0 2.6-6.4M3 4v4h4M12 7v5l3 2" />
               </svg>
             </button>
+            <button
+              class="session-view-button unified-agent-button"
+              id="unifiedAgentBtn"
+              type="button"
+              data-i18n-aria-label="unifiedAgent"
+              aria-label="Unified agent"
+              title="Unified agent"
+            >
+              <svg aria-hidden="true" viewBox="0 0 24 24">
+                <circle cx="12" cy="5" r="2" />
+                <circle cx="5" cy="18" r="2" />
+                <circle cx="19" cy="18" r="2" />
+                <path d="M12 7v5M12 12 5 16M12 12l7 4" />
+              </svg>
+            </button>
           </div>
           <div id="projects">
             <div class="empty" data-i18n="loadingSessions">Loading sessions…</div>
           </div>
         </div>
       </aside>
+      <dialog
+        class="unified-agent-dialog"
+        id="unifiedAgentDialog"
+        aria-labelledby="unifiedAgentTitle"
+      >
+        <header class="unified-agent-head">
+          <div>
+            <h2 id="unifiedAgentTitle" data-i18n="unifiedAgent">Unified agent</h2>
+            <span data-i18n="unifiedAgentPreview">Preview · background coordinator</span>
+          </div>
+          <button
+            type="button"
+            id="unifiedAgentClose"
+            data-i18n-aria-label="close"
+            aria-label="Close"
+          >
+            ×
+          </button>
+        </header>
+        <p class="unified-agent-help" data-i18n="unifiedAgentHelp">
+          A single chat collects progress from active sessions in a durable inbox.
+        </p>
+        <div class="unified-agent-setup" id="unifiedAgentSetup">
+          <label for="unifiedAgentWorkdir" data-i18n="unifiedAgentWorkdir">Work directory</label>
+          <input
+            id="unifiedAgentWorkdir"
+            type="text"
+            autocomplete="off"
+            placeholder="Default private config directory"
+          />
+          <button type="button" id="unifiedAgentOpen" data-i18n="unifiedAgentOpen">
+            Create and open
+          </button>
+        </div>
+        <div class="unified-agent-controls" id="unifiedAgentControls" hidden>
+          <button type="button" id="unifiedAgentChat" data-i18n="unifiedAgentChat">
+            Open coordinator chat
+          </button>
+          <button type="button" id="unifiedAgentToggle" data-i18n="unifiedAgentPause">
+            Pause notifications
+          </button>
+        </div>
+        <div class="unified-agent-counts" id="unifiedAgentCounts"></div>
+        <div class="unified-agent-list-head">
+          <h3 data-i18n="unifiedAgentTasks">Tasks</h3>
+        </div>
+        <div class="unified-agent-list" id="unifiedAgentTasksList"></div>
+        <div class="unified-agent-list-head">
+          <h3 data-i18n="unifiedAgentActive">Active sessions</h3>
+          <button type="button" id="unifiedAgentRefresh" data-i18n="reload">Reload</button>
+        </div>
+        <div class="unified-agent-list" id="unifiedAgentList"></div>
+      </dialog>
       <div class="settings-overlay" id="settingsOverlay" hidden>
         <section
           class="settings-window"
@@ -221,6 +289,17 @@
             </div>
             <div class="settings-page" data-settings-page="general" hidden>
               <section class="settings-card">
+                <label for="audioBackendSelect" data-i18n="voiceBackendSelect"
+                  >Voice recognition backend</label
+                >
+                <select id="audioBackendSelect">
+                  <option value="auto" data-i18n="voiceBackendAuto">Automatic</option>
+                  <option value="whiskey_asr" data-i18n="whiskeyBackend">Whiskey</option>
+                  <option value="whisper_cpp" data-i18n="whisperBackend">Whisper.cpp</option>
+                </select>
+                <div class="settings-help" data-i18n="voiceBackendSelectHelp">
+                  Switches the active backend for this Bridge and saves the choice.
+                </div>
                 <label for="languageBtn" data-i18n="language">Language</label>
                 <button id="languageBtn" type="button">中文</button>
                 <label for="themeSelect" data-i18n="theme">Theme</label>
@@ -372,6 +451,18 @@
             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></svg>
           </button>
         </nav>
+        <div class="turn-error-banner" id="turnErrorBanner" role="alert" hidden>
+          <span id="turnErrorText"></span>
+          <button id="turnErrorStopBtn" type="button" data-i18n="turnErrorStop" hidden>Stop</button>
+          <button
+            id="turnErrorDismissBtn"
+            type="button"
+            data-i18n-aria-label="dismissStatus"
+            aria-label="Dismiss status"
+          >
+            ×
+          </button>
+        </div>
         <div class="composer">
           <div class="composer-status" id="composerStatus" hidden>
             <button class="workspace-diff" id="workspaceDiff" type="button" data-i18n="gitStatus">
@@ -413,87 +504,112 @@
             <div class="composer-command-picker-title" id="composerCommandPickerTitle"></div>
             <div class="composer-command-options" id="composerCommandOptions" role="listbox"></div>
           </div>
+          <div class="composer-edit-bar" id="composerEditBar" hidden>
+            <div>
+              <strong id="composerEditTitle"></strong>
+              <span id="composerEditHelp"></span>
+            </div>
+            <button id="composerEditCancel" type="button" data-i18n="cancel">Cancel</button>
+          </div>
           <div class="composer-shell">
-            <div
-              class="send-modes"
-              role="group"
-              data-i18n-aria-label="sendModeAria"
-              aria-label="Send mode"
-            >
-              <button
-                id="sendModeToggle"
-                class="mode-button active"
-                type="button"
-                data-mode="steer"
-                aria-label="Switch to Queue"
-              >
-                Steer
-              </button>
-              <button
-                id="slashBtn"
-                class="mode-button"
-                type="button"
-                data-i18n-aria-label="slashCommands"
-                aria-label="Commands"
-                aria-expanded="false"
-              >
-                /
-              </button>
-            </div>
-            <div class="composer-actions">
-              <button
-                id="attachBtn"
-                type="button"
-                data-i18n-aria-label="addFile"
-                aria-label="Add file"
-              >
-                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></svg>
-              </button>
-              <button
-                id="voiceBtn"
-                class="unavailable"
-                type="button"
-                disabled
-                data-i18n-aria-label="recordVoice"
-                aria-label="Record voice"
-              >
-                <svg aria-hidden="true" viewBox="0 0 24 24">
-                  <rect x="9" y="3" width="6" height="12" rx="3" />
-                  <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M9 21h6" />
-                </svg>
-              </button>
-            </div>
             <input id="fileInput" type="file" multiple hidden />
             <input id="audioInput" type="file" accept="audio/*" capture hidden disabled />
-            <input id="sendMode" type="hidden" value="steer" /><textarea
+            <input id="sendMode" type="hidden" value="steer" />
+            <textarea
               id="messageText"
               rows="1"
               data-i18n-placeholder="messagePlaceholder"
               placeholder="Type a message… · ⌘ Enter to send"
               aria-controls="composerCommandOptions"
               aria-expanded="false"
-            ></textarea
-            ><button
-              id="stopBtn"
-              type="button"
-              data-i18n-aria-label="stopRunAria"
-              aria-label="Stop current run"
-              aria-hidden="true"
-              tabindex="-1"
-            >
-              <span class="submit-stop" aria-hidden="true"></span>
-              <span class="submit-spinner" aria-hidden="true"></span></button
-            ><button
-              class="primary"
-              id="submitBtn"
-              data-i18n-aria-label="submitAria"
-              aria-label="Submit message"
-            >
-              <svg class="submit-arrow" aria-hidden="true" viewBox="0 0 24 24">
-                <path d="M12 19V5M6.5 10.5 12 5l5.5 5.5" />
-              </svg>
-              <span class="submit-spinner" aria-hidden="true"></span>
-            </button>
+            ></textarea>
+            <div class="composer-toolbar">
+              <div
+                class="send-modes"
+                role="group"
+                data-i18n-aria-label="sendModeAria"
+                aria-label="Send mode"
+              >
+                <button
+                  id="sendModeToggle"
+                  class="mode-button active"
+                  type="button"
+                  data-mode="steer"
+                  aria-expanded="false" aria-controls="deliveryMenu" aria-label="Send mode"
+                >
+                  Steer
+                </button>
+                <div id="deliveryMenu" hidden>
+                  <button type="button" data-mode="keep" data-i18n="keepTask">Steer! · Keep task</button>
+                  <button type="button" data-mode="steer" data-i18n="followUp">Steer</button>
+                  <button type="button" data-mode="send" data-i18n="queue">Queue</button>
+                  <button type="button" data-mode="draft" data-i18n="savedDraft">Draft</button>
+                </div>
+                <button
+                  id="slashBtn"
+                  class="mode-button"
+                  type="button"
+                  data-i18n-aria-label="slashCommands"
+                  aria-label="Commands"
+                  aria-expanded="false"
+                >
+                  /
+                </button>
+              </div>
+              <div class="composer-actions">
+                <div class="attach-control">
+                  <button
+                    id="attachBtn"
+                    type="button"
+                    data-i18n-aria-label="addFile"
+                    aria-label="Add file"
+                    aria-expanded="false"
+                    aria-controls="attachOptions"
+                  >
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></svg>
+                  </button>
+                  <div class="attach-options" id="attachOptions" hidden>
+                    <button type="button" id="chooseFileBtn" data-i18n="addFile">Add file or image</button>
+                    <button type="button" id="attachDraftBtn" data-i18n="attachDraftText">Attach input as text file</button>
+                  </div>
+                </div>
+                <button
+                  id="voiceBtn"
+                  class="unavailable"
+                  type="button"
+                  disabled
+                  data-i18n-aria-label="recordVoice"
+                  aria-label="Record voice"
+                >
+                  <svg aria-hidden="true" viewBox="0 0 24 24">
+                    <rect x="9" y="3" width="6" height="12" rx="3" />
+                    <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M9 21h6" />
+                  </svg>
+                </button>
+              </div>
+              <button type="button" class="composer-keyboard-done" data-i18n="keyboardDone">Done</button>
+              <button
+                id="stopBtn"
+                type="button"
+                data-i18n-aria-label="stopRunAria"
+                aria-label="Stop current run"
+                aria-hidden="true"
+                tabindex="-1"
+              >
+                <span class="submit-stop" aria-hidden="true"></span>
+                <span class="submit-spinner" aria-hidden="true"></span></button
+              ><button
+                class="primary"
+                id="submitBtn"
+                data-i18n-aria-label="submitAria"
+                aria-label="Submit message"
+              >
+                <svg class="submit-arrow" aria-hidden="true" viewBox="0 0 24 24">
+                  <path d="M12 19V5M6.5 10.5 12 5l5.5 5.5" />
+                </svg>
+                <span class="submit-spinner" aria-hidden="true"></span>
+              </button>
+            </div>
           </div>
           <div class="composer-foot">
             <span class="meta" data-i18n="targetPolicy"
@@ -524,7 +640,19 @@
             </div>
             <div class="meta" id="temporaryHint">In memory · not saved to history</div>
           </div>
+          <button
+            class="temporary-close"
+            id="temporaryCloseTextBtn"
+            type="button"
+            data-i18n="close"
+          >
+            Close
+          </button>
         </div>
+        <details id="subagentPrompts" class="subagent-prompts" hidden>
+          <summary></summary>
+          <div class="subagent-prompt-list"></div>
+        </details>
         <div class="temporary-messages" id="temporaryMessages"></div>
         <div class="composer temporary-composer" id="temporaryComposer">
           <div class="composer-reference temporary-reference" id="temporaryReference" hidden>
@@ -536,30 +664,33 @@
             </div>
           </div>
           <div class="composer-shell temporary-composer-shell">
-            <div class="send-modes" aria-hidden="true">
-              <span class="mode-button" data-i18n="temporaryShort">Temp</span>
-            </div>
             <textarea
               id="temporaryText"
               rows="1"
               data-i18n-placeholder="temporaryPlaceholder"
               placeholder="Ask in this temporary conversation…"
             ></textarea>
-            <button class="danger" id="temporaryStopBtn" type="button" hidden>
-              <span class="submit-stop" aria-hidden="true"></span>
-            </button>
-            <button
-              class="primary"
-              id="temporarySendBtn"
-              type="button"
-              data-i18n-aria-label="submitAria"
-              aria-label="Submit message"
-            >
-              <svg class="submit-arrow" aria-hidden="true" viewBox="0 0 24 24">
-                <path d="M12 19V5M6.5 10.5 12 5l5.5 5.5" />
-              </svg>
-              <span class="submit-spinner" aria-hidden="true"></span>
-            </button>
+            <div class="composer-toolbar">
+              <div class="send-modes" aria-hidden="true">
+                <span class="mode-button" data-i18n="temporaryShort">Temp</span>
+              </div>
+              <button type="button" class="composer-keyboard-done" data-i18n="keyboardDone">Done</button>
+              <button class="danger" id="temporaryStopBtn" type="button" hidden>
+                <span class="submit-stop" aria-hidden="true"></span>
+              </button>
+              <button
+                class="primary"
+                id="temporarySendBtn"
+                type="button"
+                data-i18n-aria-label="submitAria"
+                aria-label="Submit message"
+              >
+                <svg class="submit-arrow" aria-hidden="true" viewBox="0 0 24 24">
+                  <path d="M12 19V5M6.5 10.5 12 5l5.5 5.5" />
+                </svg>
+                <span class="submit-spinner" aria-hidden="true"></span>
+              </button>
+            </div>
           </div>
         </div>
       </section>
@@ -578,6 +709,13 @@
             <button id="copySessionIdBtn" type="button" data-i18n="copySessionId" disabled>
               Copy session ID
             </button>
+            <div id="sessionInstructions" class="session-instructions" hidden>
+              <button id="sessionAgentsBtn" type="button" disabled></button>
+              <details id="sessionInstructionsMore" hidden>
+                <summary data-i18n-aria-label="moreInstructions" aria-label="More instruction files">…</summary>
+                <div id="sessionInstructionChoices"></div>
+              </details>
+            </div>
             <button id="relocateThreadBtn" type="button" data-i18n="relocateSession" disabled>
               Change session directory
             </button>
@@ -588,6 +726,15 @@
               Archive current session
             </button>
           </div>
+          <section id="approvalPanel" hidden>
+            <strong data-i18n="approvalTitle">Command approvals</strong>
+            <div class="approval-options">
+              <button type="button" data-mode="auto_review" data-i18n="approvalAuto">Auto review</button>
+              <button type="button" data-mode="full_access" data-i18n="approvalFull">Full access</button>
+            </div>
+            <span id="approvalHint" role="status"></span>
+            <button type="button" id="approvalRetry" hidden data-i18n="retryPreview">Retry</button>
+          </section>
           <section class="thread-statistics" id="threadStatistics" hidden>
             <h3 data-i18n="sessionStatistics">Session statistics</h3>
             <div class="thread-stat-grid" id="threadStatGrid"></div>
@@ -738,9 +885,11 @@
       </div>
       <footer class="goal-actions">
         <button id="goalToggleBtn" type="button"></button>
+        <button id="goalDeleteBtn" type="button" data-i18n="deleteGoal" hidden>Delete goal</button>
         <span class="goal-action-help" id="goalActionHelp"></span>
       </footer>
     </aside>
+    <div class="async-stack">
     <aside
       class="question-float"
       id="asyncQuestionPanel"
@@ -754,15 +903,20 @@
             >Codex has a question</strong
           >
         </div>
-        <button
-          id="asyncQuestionHideBtn"
-          class="goal-icon-button"
-          type="button"
-          data-i18n-aria-label="asyncQuestionHide"
-          aria-label="Hide question"
-        >
-          ×
-        </button>
+        <div class="goal-head-actions">
+          <button id="asyncQuestionDismissBtn" type="button" data-i18n="asyncQuestionDismiss">
+            Dismiss
+          </button>
+          <button
+            id="asyncQuestionHideBtn"
+            class="goal-icon-button"
+            type="button"
+            data-i18n-aria-label="asyncQuestionHide"
+            aria-label="Hide question"
+          >
+            ×
+          </button>
+        </div>
       </header>
       <form id="asyncQuestionForm" class="question-form">
         <div id="asyncQuestionFields"></div>
@@ -779,6 +933,22 @@
     >
       Question
     </button>
+    <aside id="asyncNotice" aria-labelledby="asyncNoticeTitle" hidden>
+      <header class="notice-head">
+        <button id="asyncNoticeToggle" type="button" aria-controls="asyncNoticeText" aria-expanded="false">
+          <span id="asyncNoticeTitle" data-i18n="asyncNoticeTitle">Agent update</span>
+          <span id="asyncNoticeCount"></span>
+        </button>
+        <div id="asyncNoticeActions" hidden>
+          <button id="asyncNoticePrev" type="button" data-i18n-aria-label="previousNotice" aria-label="Previous update">↑</button>
+          <span id="asyncNoticePosition"></span>
+          <button id="asyncNoticeNext" type="button" data-i18n-aria-label="nextNotice" aria-label="Next update">↓</button>
+          <button id="asyncNoticeDismiss" type="button" data-i18n="asyncQuestionDismiss">Dismiss</button>
+        </div>
+      </header>
+      <div id="asyncNoticeText" aria-live="polite" hidden></div>
+    </aside>
+    </div>
     <div class="selection-actions" id="selectionActions" role="toolbar" hidden>
       <button id="selectionCopyBtn" type="button" data-i18n="copy">Copy</button>
       <button id="selectionInsertBtn" type="button" data-i18n="insertConversation">Insert</button>
@@ -925,6 +1095,10 @@
         <div class="file-preview-transfer" id="filePreviewTransfer" hidden>
           <progress id="filePreviewProgress" max="100" value="0"></progress>
           <span id="filePreviewProgressText"></span>
+        </div>
+        <div class="file-preview-status" id="filePreviewStatus" hidden>
+          <span id="filePreviewStatusText" role="status"></span>
+          <button id="filePreviewRetry" type="button" data-i18n="retryPreview" hidden>Retry</button>
         </div>
         <div class="file-preview-body" id="filePreviewBody"></div>
       </section>

@@ -52,12 +52,15 @@ pub(crate) fn transcribe(
     if !status.is_success() {
         return Err(BackendFailure {
             code: "audio_transcription_failed",
-            message: format!("whisper.cpp returned HTTP {status}: {}", truncate(&body)),
+            message: format!(
+                "local ASR server returned HTTP {status}: {}",
+                truncate(&body)
+            ),
         });
     }
     let value: Value = serde_json::from_str(&body).map_err(|error| BackendFailure {
         code: "audio_transcription_failed",
-        message: format!("whisper.cpp returned invalid JSON: {error}"),
+        message: format!("local ASR server returned invalid JSON: {error}"),
     })?;
     let transcript = value
         .get("text")
@@ -66,7 +69,7 @@ pub(crate) fn transcribe(
         .filter(|text| !text.is_empty())
         .ok_or_else(|| BackendFailure {
             code: "audio_transcription_empty",
-            message: "whisper.cpp did not detect speech".to_owned(),
+            message: "local ASR server did not detect speech".to_owned(),
         })?;
     Ok(if simplify_chinese {
         zhhz::Converter::new(zhhz::Config::T2s).convert(transcript)

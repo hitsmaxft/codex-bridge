@@ -36,13 +36,13 @@ still use the account and network configured by Codex itself.
 
 ## Release highlights
 
-### v0.3.15 · 2026-11-03
+### v0.4.0 · 2026-12-23
 
-- **Reliable messages:** queued and Steer messages reconcile with conversation history, including long-running sessions.
-- **Clearer status:** new projects appear automatically, model changes show when they are still taking effect, and clarification replies appear in the message flow.
-- **Files:** downloads show progress; iOS can share a file from its preview without leaving the app.
+- **Drafts.** Save messages on the host and send each one when you are ready.
+- **Conversations.** Fork with inherited history, edit prompts in the composer, and follow subagents without leaving the parent session.
+- **Files and voice.** Resume interrupted transfers, browse media, and see transcripts update while you speak.
 
-See the [latest release notes](docs/releases/v0.3.15.md) or the
+See the [latest release notes](docs/releases/v0.4.0.md) or the
 [complete release history](docs/releases/).
 
 ## Web UI

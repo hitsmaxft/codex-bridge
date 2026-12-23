@@ -54,6 +54,12 @@ export function runtimeArchitectureModel({
           : "componentStopped",
       nameKey: "whisperBackend",
     };
+  } else if (voiceBackend === "whiskey_asr") {
+    voice = {
+      phase: voiceEnabled ? "running" : "stopped",
+      labelKey: voiceEnabled ? "componentRunning" : "componentStopped",
+      nameKey: "whiskeyBackend",
+    };
   } else if (voiceBackend === "demo_wasm") {
     voice = {
       phase: voiceEnabled ? "running" : "stopped",

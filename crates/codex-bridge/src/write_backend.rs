@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::os::unix::fs::FileTypeExt;
@@ -80,6 +80,7 @@ struct AppServerSession {
 struct AppServerEventBus {
     sender: broadcast::Sender<Value>,
     sequence: AtomicU64,
+    approvals: RwLock<HashMap<String, crate::ApprovalMode>>,
 }
 
 impl AppServerEventBus {
@@ -88,6 +89,7 @@ impl AppServerEventBus {
         Self {
             sender,
             sequence: AtomicU64::new(0),
+            approvals: RwLock::new(HashMap::new()),
         }
     }
 
@@ -97,6 +99,16 @@ impl AppServerEventBus {
 
     fn current_sequence(&self) -> u64 {
         self.sequence.load(Ordering::Acquire)
+    }
+
+    fn record_approval(&self, id: &str, settings: &Value) {
+        if let Ok(mut modes) = self.approvals.write() {
+            if let Some(mode) = crate::ApprovalMode::from_settings(settings) {
+                modes.insert(id.to_owned(), mode);
+            } else {
+                modes.remove(id);
+            }
+        }
     }
 
     fn publish(&self, mut event: Value) -> bool {
@@ -267,14 +279,48 @@ impl CodexCliBackend {
         input: &[Value],
         client_user_message_id: &str,
     ) -> Result<StartedTurnReceipt, BackendFailure> {
-        let result = self.app_server_rpc(
-            "turn/start",
-            json!({
-                "threadId": thread_id,
-                "input": input,
-                "clientUserMessageId": client_user_message_id,
-            }),
-        )?;
+        self.start_turn_from(
+            thread_id,
+            input,
+            client_user_message_id,
+            &Default::default(),
+        )
+    }
+
+    pub fn start_turn_from(
+        &self,
+        thread_id: &str,
+        input: &[Value],
+        client_user_message_id: &str,
+        origin: &crate::delegation::MessageOrigin,
+    ) -> Result<StartedTurnReceipt, BackendFailure> {
+        let mut params = json!({"threadId":thread_id, "input":input, "clientUserMessageId":client_user_message_id});
+        if let Some(source) = origin.for_target(thread_id) {
+            if let [item] = input {
+                if let Some(text) = item["text"].as_str().filter(|text| {
+                    item["type"] == "text"
+                        && crate::delegation::parse(text).is_some_and(|(id, _)| id == source)
+                }) {
+                    params["toolOutput"] = json!({"namespace":"codex_app","name":"send_message_to_thread","output":text,"retain":true});
+                    params["input"] = json!([]);
+                }
+            }
+            if let Some(parent) = origin
+                .parent_turn_id
+                .as_deref()
+                .filter(|id| crate::delegation::valid_id(id))
+            {
+                params["parentTurnId"] = json!(parent);
+                if let Some(root) = origin
+                    .root_turn_id
+                    .as_deref()
+                    .filter(|id| crate::delegation::valid_id(id))
+                {
+                    params["rootTurnId"] = json!(root);
+                }
+            }
+        }
+        let result = self.app_server_rpc("turn/start", params)?;
         let turn_id = result
             .pointer("/turn/id")
             .and_then(Value::as_str)
@@ -311,6 +357,10 @@ impl CodexCliBackend {
             .as_ref()
             .ok_or_else(app_server_unavailable)?;
         app_server.release_thread(thread_id)
+    }
+
+    pub fn approval_mode(&self, id: &str) -> Option<crate::ApprovalMode> {
+        self.app_server.as_ref()?.events.approvals.read().ok()?.get(id).copied()
     }
 
     pub fn thread_writer_state(&self, thread_id: &str) -> ThreadWriterState {
@@ -364,11 +414,24 @@ impl CodexCliBackend {
         turn_id: &str,
         input: &[Value],
     ) -> Result<BackendSuccess, BackendFailure> {
-        let params = json!({
+        self.steer_with_id(thread_id, turn_id, input, None)
+    }
+
+    pub fn steer_with_id(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        input: &[Value],
+        client_id: Option<&str>,
+    ) -> Result<BackendSuccess, BackendFailure> {
+        let mut params = json!({
             "threadId": thread_id,
             "input": input,
             "expectedTurnId": turn_id
         });
+        if let Some(id) = client_id {
+            params["clientUserMessageId"] = json!(id);
+        }
         self.run_app_server_rpc("turn/steer", params, "codex_app_server_steer")
     }
 
@@ -732,6 +795,24 @@ impl AppServerSession {
     }
 }
 
+// Dropping the last subscription to a new thread can destroy its only copy.
+#[derive(Default)]
+struct ThreadSubscriptions {
+    awaiting_first_turn: HashSet<String>,
+    recent: VecDeque<String>,
+}
+
+impl ThreadSubscriptions {
+    fn contains(&self, id: &str) -> bool {
+        self.awaiting_first_turn.contains(id) || self.recent.iter().any(|item| item == id)
+    }
+
+    fn forget(&mut self, id: &str) {
+        self.awaiting_first_turn.remove(id);
+        self.recent.retain(|item| item != id);
+    }
+}
+
 fn app_server_worker(
     socket: PathBuf,
     thread_cache_limit: usize,
@@ -742,11 +823,11 @@ fn app_server_worker(
 ) {
     let mut websocket = None;
     let mut next_request_id = 1_i64;
-    let mut watched_threads = VecDeque::<String>::new();
+    let mut watched_threads = ThreadSubscriptions::default();
     loop {
         match commands.recv_timeout(APP_SERVER_IDLE_POLL) {
             Ok(AppServerCommand::ForgetThread { thread_id }) => {
-                watched_threads.retain(|watched| watched != &thread_id);
+                watched_threads.forget(&thread_id);
                 if let Ok(mut states) = writer_states.write() {
                     states.remove(&thread_id);
                 }
@@ -756,7 +837,8 @@ fn app_server_worker(
                     &socket,
                     &mut websocket,
                     &mut next_request_id,
-                    &watched_threads,
+                    &mut watched_threads,
+                    &writer_states,
                     &events,
                     &runtime,
                 ) {
@@ -781,6 +863,15 @@ fn app_server_worker(
                                 .get("ephemeral")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false);
+                        let first_turn_thread = params["threadId"]
+                            .as_str()
+                            .filter(|id| {
+                                matches!(
+                                    method.as_str(),
+                                    "turn/start" | "thread/queue/start" | "thread/read"
+                                ) && watched_threads.awaiting_first_turn.contains(*id)
+                            })
+                            .map(str::to_owned);
                         let result = session_rpc(
                             websocket.as_mut().expect("connection ensured"),
                             &mut next_request_id,
@@ -795,14 +886,39 @@ fn app_server_worker(
                                 .and_then(|result| result.pointer("/thread/id"))
                                 .and_then(Value::as_str)
                             {
+                                watched_threads
+                                    .awaiting_first_turn
+                                    .insert(thread_id.to_owned());
+                                set_thread_writer_state(
+                                    &writer_states,
+                                    thread_id,
+                                    ThreadWriterState::Owned,
+                                );
+                            }
+                        }
+                        if let Some(thread_id) = first_turn_thread {
+                            if result.as_ref().is_ok_and(|r| {
+                                if method == "thread/read" {
+                                    // Another client may have started the first turn.
+                                    app_server_thread_is_active(r)
+                                        || r.pointer("/thread/turns")
+                                            .and_then(Value::as_array)
+                                            .is_some_and(|turns| !turns.is_empty())
+                                } else {
+                                    r.pointer("/turn/id")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|id| !id.is_empty())
+                                }
+                            }) {
+                                watched_threads.awaiting_first_turn.remove(&thread_id);
                                 remember_owned_thread(
                                     websocket.as_mut().expect("connection ensured"),
                                     &mut next_request_id,
-                                    &mut watched_threads,
+                                    &mut watched_threads.recent,
                                     thread_cache_limit,
                                     &writer_states,
                                     &events,
-                                    thread_id,
+                                    &thread_id,
                                 );
                             }
                         }
@@ -816,10 +932,15 @@ fn app_server_worker(
                         thread_id,
                         response,
                     } => {
-                        if let Some(index) = watched_threads.iter().position(|id| id == &thread_id)
-                        {
-                            watched_threads.remove(index);
-                            watched_threads.push_back(thread_id.clone());
+                        if watched_threads.contains(&thread_id) {
+                            if let Some(index) = watched_threads
+                                .recent
+                                .iter()
+                                .position(|id| id == &thread_id)
+                            {
+                                watched_threads.recent.remove(index);
+                                watched_threads.recent.push_back(thread_id.clone());
+                            }
                             set_thread_writer_state(
                                 &writer_states,
                                 &thread_id,
@@ -836,26 +957,15 @@ fn app_server_worker(
                                 &events,
                             );
                             if result.is_ok() {
-                                set_thread_writer_state(
+                                remember_owned_thread(
+                                    websocket.as_mut().expect("connection ensured"),
+                                    &mut next_request_id,
+                                    &mut watched_threads.recent,
+                                    thread_cache_limit,
                                     &writer_states,
+                                    &events,
                                     &thread_id,
-                                    ThreadWriterState::Owned,
                                 );
-                                watched_threads.push_back(thread_id.clone());
-                                if watched_threads.len() > thread_cache_limit {
-                                    if let Some(evicted) = watched_threads.pop_front() {
-                                        let _ = session_rpc(
-                                            websocket.as_mut().expect("connection ensured"),
-                                            &mut next_request_id,
-                                            "thread/unsubscribe",
-                                            json!({"threadId": evicted}),
-                                            &events,
-                                        );
-                                        if let Ok(mut states) = writer_states.write() {
-                                            states.remove(&evicted);
-                                        }
-                                    }
-                                }
                             } else if let Err(error) = &result {
                                 set_thread_writer_state(
                                     &writer_states,
@@ -884,7 +994,7 @@ fn app_server_worker(
                         thread_id,
                         response,
                     } => {
-                        if !watched_threads.iter().any(|watched| watched == &thread_id) {
+                        if !watched_threads.contains(&thread_id) {
                             let _ = response.send(Err(BackendFailure {
                                 code: "thread_writer_not_owned",
                                 message: "this app-server does not own the session writer"
@@ -900,7 +1010,7 @@ fn app_server_worker(
                             &events,
                         );
                         if result.is_ok() {
-                            watched_threads.retain(|watched| watched != &thread_id);
+                            watched_threads.forget(&thread_id);
                             set_thread_writer_state(
                                 &writer_states,
                                 &thread_id,
@@ -992,7 +1102,8 @@ fn ensure_app_server_connection(
     app_server_socket: &Path,
     websocket: &mut Option<WebSocket<UnixStream>>,
     next_request_id: &mut i64,
-    watched_threads: &VecDeque<String>,
+    watched_threads: &mut ThreadSubscriptions,
+    writer_states: &RwLock<HashMap<String, ThreadWriterState>>,
     events: &AppServerEventBus,
     runtime: &Arc<RwLock<AppServerRuntimeInfo>>,
 ) -> Result<(), BackendFailure> {
@@ -1077,14 +1188,37 @@ fn ensure_app_server_connection(
         .and_then(Value::as_str)
         .map(str::to_owned);
     emit_connection_event(events, runtime, "connected", user_agent.as_deref(), None);
-    for thread_id in watched_threads {
-        session_rpc(
+    let mut lost = Vec::new();
+    for thread_id in watched_threads
+        .recent
+        .iter()
+        .chain(&watched_threads.awaiting_first_turn)
+    {
+        if let Err(error) = session_rpc(
             &mut connected,
             next_request_id,
             "thread/resume",
             json!({"threadId": thread_id, "excludeTurns": true}),
             events,
-        )?;
+        ) {
+            if !watched_threads.awaiting_first_turn.contains(thread_id)
+                || error.code != "app_server_rejected"
+            {
+                return Err(error);
+            }
+            lost.push((
+                thread_id.clone(),
+                if active_writer_conflict(&error) {
+                    ThreadWriterState::External
+                } else {
+                    ThreadWriterState::Unavailable
+                },
+            ));
+        }
+    }
+    for (thread_id, state) in lost {
+        watched_threads.forget(&thread_id);
+        set_thread_writer_state(writer_states, &thread_id, state);
     }
     *websocket = Some(connected);
     Ok(())
@@ -1132,7 +1266,13 @@ fn session_rpc(
                     .get_mut()
                     .set_read_timeout(Some(APP_SERVER_IDLE_POLL))
                     .ok();
-                return rpc_result(response);
+                let result = rpc_result(response)?;
+                if matches!(method, "thread/start" | "thread/resume" | "thread/fork") {
+                    if let Some(id) = result.pointer("/thread/id").and_then(Value::as_str) {
+                        events.record_approval(id, &result);
+                    }
+                }
+                return Ok(result);
             }
         }
     }
@@ -1153,6 +1293,11 @@ fn read_app_server_message(
         message: format!("app-server returned invalid JSON: {error}"),
     })?;
     if value.get("method").is_some() {
+        if value["method"] == "thread/settings/updated" {
+            if let Some(id) = value["params"]["threadId"].as_str() {
+                events.record_approval(id, &value["params"]["threadSettings"]);
+            }
+        }
         let event_type = if value.get("id").is_some() {
             "app_server_request"
         } else {
@@ -1172,6 +1317,11 @@ fn emit_connection_event(
     user_agent: Option<&str>,
     error: Option<&str>,
 ) {
+    if status == "disconnected" {
+        if let Ok(mut modes) = events.approvals.write() {
+            modes.clear();
+        }
+    }
     if let Ok(mut info) = runtime.write() {
         info.connected = status == "connected";
         if user_agent.is_some() {
@@ -1466,10 +1616,11 @@ mod tests {
         let mut events = backend.subscribe_app_server_events().unwrap();
 
         let steer = backend
-            .steer_via_app_server(
+            .steer_with_id(
                 "thread-1",
                 "turn-1",
                 &[json!({"type":"text", "text":"guide", "text_elements":[]})],
+                Some("guide-id"),
             )
             .unwrap();
         assert_eq!(steer.backend, "codex_app_server_steer");
@@ -1493,6 +1644,7 @@ mod tests {
         assert_eq!(requests[0]["method"], "initialize");
         assert_eq!(requests[1]["method"], "initialized");
         assert_eq!(requests[2]["method"], "turn/steer");
+        assert_eq!(requests[2]["params"]["clientUserMessageId"], "guide-id");
         assert_eq!(requests[2]["params"]["threadId"], "thread-1");
         assert_eq!(requests[2]["params"]["expectedTurnId"], "turn-1");
         assert_eq!(requests[2]["params"]["input"][0]["text"], "guide");
@@ -1504,6 +1656,25 @@ mod tests {
 
         std::fs::remove_file(&sock_path).unwrap();
         std::fs::remove_dir(&sock_dir).unwrap();
+    }
+
+    #[test]
+    fn approval_profiles_match_native_settings_and_isolate_threads() {
+        use crate::ApprovalMode::*;
+        let events = AppServerEventBus::new(4);
+        for (id, mode) in [("a", AutoReview), ("b", FullAccess)] {
+            let mut settings = mode.settings(id);
+            assert_eq!(settings["threadId"], id);
+            assert_eq!(settings["approvalPolicy"], if id == "a" { "on-request" } else { "never" });
+            settings["activePermissionProfile"] = json!({"id": settings["permissions"]});
+            events.record_approval(id, &settings);
+            assert_eq!(events.approvals.read().unwrap()[id], mode);
+        }
+        events.record_approval("a", &json!({"activePermissionProfile":{"id":":workspace"},
+            "approvalPolicy":"on-request","approvalsReviewer":"user"}));
+        let modes = events.approvals.read().unwrap();
+        assert!(!modes.contains_key("a"));
+        assert_eq!(modes["b"], FullAccess);
     }
 
     #[test]
@@ -1609,7 +1780,7 @@ mod tests {
     }
 
     #[test]
-    fn newly_started_thread_is_owned_without_resuming_an_empty_rollout() {
+    fn new_thread_survives_subscription_churn_until_first_turn_is_accepted() {
         let sequence = SOCKET_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let sock_dir = std::env::temp_dir().join(format!(
             "codex-thread-start-test-{}-{sequence}",
@@ -1638,12 +1809,43 @@ mod tests {
                         .into(),
                 ))
                 .unwrap();
-            start["method"].clone()
+            assert_eq!(start["method"], "thread/start");
+            let mut evicted = Vec::new();
+            let mut first_turn_attempts = 0;
+            loop {
+                let request = read_json(&mut websocket);
+                let method = request["method"].as_str().unwrap();
+                let params = &request["params"];
+                let mut reply = json!({"id": request["id"], "result": {}});
+                match method {
+                    "thread/resume" => assert_ne!(params["threadId"], "thread-empty"),
+                    "thread/unsubscribe" => evicted.push(params["threadId"].clone()),
+                    "turn/start" => {
+                        assert_eq!(params["threadId"], "thread-empty");
+                        assert!(!evicted.contains(&json!("thread-empty")));
+                        first_turn_attempts += 1;
+                        reply = if first_turn_attempts == 1 {
+                            json!({"id": request["id"], "error":{"code": -32602,"message":"invalid input"}})
+                        } else {
+                            json!({"id": request["id"], "result":{"turn":{"id":"first"}}})
+                        };
+                    }
+                    "thread/loaded/list" => {}
+                    other => panic!("unexpected request: {other}"),
+                }
+                websocket
+                    .send(Message::Text(reply.to_string().into()))
+                    .unwrap();
+                if method == "thread/loaded/list" {
+                    break;
+                }
+            }
+            evicted
         });
         let backend = CodexCliBackend::new_with_thread_cache(
             PathBuf::from("/unused/codex"),
             Some(sock_path.clone()),
-            3,
+            1,
         );
         let started = backend
             .app_server_rpc("thread/start", json!({"cwd": "/tmp/project"}))
@@ -1657,7 +1859,31 @@ mod tests {
             backend.watch_thread("thread-empty").unwrap()["cached"],
             true
         );
-        assert_eq!(server.join().unwrap(), "thread/start");
+        backend.watch_thread("previous").unwrap();
+        let input = [json!({"type":"text","text":"hello"})];
+        assert!(backend
+            .start_turn("thread-empty", &input, "attempt-1")
+            .is_err());
+        backend.watch_thread("other").unwrap();
+        assert_eq!(
+            backend.watch_thread("thread-empty").unwrap()["cached"],
+            true
+        );
+        assert_eq!(
+            backend
+                .start_turn("thread-empty", &input, "attempt-2")
+                .unwrap()
+                .turn_id,
+            "first"
+        );
+        backend.watch_thread("last").unwrap();
+        backend
+            .app_server_rpc("thread/loaded/list", json!({}))
+            .unwrap();
+        assert_eq!(
+            server.join().unwrap(),
+            vec![json!("previous"), json!("other"), json!("thread-empty")]
+        );
         std::fs::remove_file(&sock_path).unwrap();
         std::fs::remove_dir(&sock_dir).unwrap();
     }

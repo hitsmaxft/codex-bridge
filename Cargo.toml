@@ -19,7 +19,7 @@ incremental = false
 debug = 0
 
 [workspace.package]
-version = "0.3.15"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 
@@ -40,7 +40,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 getrandom = "0.3"
 infer = "0.22"
 toml = "1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 zhhz = "0.8.2"
 webauthn-rs = "0.5.5"

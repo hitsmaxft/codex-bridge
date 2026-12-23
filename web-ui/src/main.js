@@ -1,3 +1,5 @@
+import { editPins, pinContents, projectPinMenu } from "./pin-layout.js";
+import { isComposerImage } from "./file-upload.js";
 import "./styles.css";
 import {
   $,
@@ -10,13 +12,16 @@ import {
   uploadComposerFile,
   run,
   subscribeEvents,
+  watchPending,
   timeText,
 } from "./api.js";
+import { renderSubagentPrompts, subagentProgress, subagentProgressNode } from "./subagent-progress.js";
 import { goalToggleState } from "./goal-state.js";
 import { modelStatusLabel } from "./model-transition.js";
 import { asyncQuestionReplyMode } from "./async-question-state.js";
 import { questionPanelKey, snapshotIsCurrent } from "./floating-panel-state.js";
 import { commandPickerTrigger } from "./command-picker.js";
+import { diffLineKind } from "./diff-lines.js";
 import {
   imageFileFromSource,
   pastedFiles,
@@ -25,6 +30,7 @@ import {
 } from "./clipboard-images.js";
 import { appendLiveCommandText, commandOutputModel, isCommandTool } from "./command-output.js";
 import { applyLanguage, getLanguage, LANGUAGE_STORAGE_KEY, t as tr } from "./i18n.js";
+import { initUnifiedAgentUi } from "./unified-agent-ui.js";
 import { MAX_PASTED_TEXT_BYTES, shouldAttachPastedText } from "./large-paste.js";
 import { markdownNode } from "./markdown.js";
 import { memoryCitationModel } from "./memory-citations.js";
@@ -35,9 +41,11 @@ import {
   toolFileList,
 } from "./message-presentation.js";
 import {
+  recordSteerReceipt,
   mergePendingSnapshot,
   pendingInputSummary,
   reconcilePendingMessages,
+  restorePendingDraft,
 } from "./pending-state.js";
 import {
   browserNotificationState,
@@ -53,6 +61,7 @@ import {
   shouldOfferStop,
 } from "./composer-state.js";
 import {
+  hasNewActiveThreads,
   persistExpandedProjects,
   recentSidebarThreads,
   sidebarProjectGroups,
@@ -61,18 +70,22 @@ import {
 import { renderRuntimeArchitecture } from "./runtime-architecture.js";
 import { taskOverview } from "./task-overview.js";
 import { toolOutputImageUrls } from "./tool-image.js";
+import { imageViewerItemsForTrigger, toolImageGalleryItemKey } from "./image-viewer-list.js";
+import { imageNeedsVerticalScroll, scrollAfterScale } from "./image-viewer-geometry.js";
 import {
   reconcileCompactionProgress,
   startCompactionProgress,
   updateCompactionProgress,
 } from "./compaction-progress.js";
 import { orderedTurnChildren, turnUsageHost } from "./turn-stack.js";
-import { createToolGroupClock, formatRunningToolDuration } from "./tool-duration.js";
+import { createToolGroupClock, formatRunningToolDuration, formatToolAge } from "./tool-duration.js";
 import { trafficMonitor } from "./traffic-monitor.js";
+import { composeVoiceTranscript } from "./voice-transcript.js";
 import { weeklyUsageBuckets } from "./weekly-usage-chart.js";
 import { initPasskeySettings } from "./passkey-settings.js";
 import { initSettingsPanel } from "./settings-panel.js";
 import {
+  forgetSessionId,
   rememberSessionId,
   sessionHash,
   sessionIdFromHash,
@@ -99,6 +112,7 @@ import {
   messageBottomDistance,
   messageBottomScrollTop,
   messagePersistsWhenTurnCollapsed,
+  silentAssistantFinal,
   scrollTopForViewportAnchor,
   shouldFollowMessageTail,
   shouldResumeMessageTail,
@@ -106,6 +120,7 @@ import {
   visibleTimelineMessages,
 } from "./viewport-state.js";
 import {
+  endsToolPhase,
   activeActivityOverlay,
   activityOverlayConfirmed,
   completedActivityOverlay,
@@ -373,6 +388,12 @@ function renderManagedServices() {
   );
   root.textContent = "";
   if (!services) return;
+  const backendSelect = $("audioBackendSelect"),
+    backend = services.audio_backend;
+  backendSelect.value = backend?.selected || "auto";
+  backendSelect.querySelector('[value="whiskey_asr"]').disabled = !backend?.whiskey_available;
+  backendSelect.querySelector('[value="whisper_cpp"]').disabled = !backend?.whisper_available;
+  backendSelect.disabled = !backend || Boolean(voiceSession) || voiceTranscribing;
   const heading = document.createElement("div");
   heading.className = "component-status-title";
   heading.textContent = tr("managedComponents");
@@ -381,11 +402,12 @@ function renderManagedServices() {
   for (const [key, label, service] of [
     ["app-server", tr("appServerComponent"), services.app_server],
     ["ws-bridge", tr("wsBridgeComponent"), services.desktop_interposition],
-    ["whisper", tr("whisperComponent"), services.whisper],
+    ...(services.whisper?.enabled ? [["whisper", tr("whisperComponent"), services.whisper]] : []),
+    ...(services.whiskey?.enabled ? [["whiskey", tr("whiskeyBackend"), services.whiskey]] : []),
   ]) {
     const status = service?.status || {},
       enabled = Boolean(service?.enabled),
-      running = enabled && Boolean(status.running),
+      running = enabled && (key === "whiskey" ? Boolean(service.ready) : Boolean(status.running)),
       limited = running && service?.capability === "resume_compatibility_only",
       failed = enabled && !running && Boolean(status.last_error),
       entry = document.createElement("details"),
@@ -411,7 +433,11 @@ function renderManagedServices() {
             ? tr("componentRunning")
             : tr("componentStopped");
     detail.className = "component-detail";
-    if (enabled) {
+    if (key === "whiskey") {
+      const ownership = document.createElement("div");
+      ownership.textContent = tr("whiskeyServiceDetail");
+      detail.appendChild(ownership);
+    } else if (enabled) {
       const restart = document.createElement("div");
       restart.textContent = tr("restartCount", { count: status.restart_count || 0 });
       detail.appendChild(restart);
@@ -868,10 +894,58 @@ function renderThreadStatistics(statistics = state.threadStatistics) {
 let expandedGoalThreadId = null;
 let goalStateVersion = 0;
 const asyncQuestionsByThread = new Map();
+const asyncNoticesByThread = new Map();
+const noticeSelection = new Map();
+let expandedNoticeThread = null;
+let renderedNotice = null;
+function noticePage() {
+  const threadId = state.current?.id;
+  const items = (asyncNoticesByThread.get(threadId) || []).filter(
+    (item) => !answeredAsyncQuestions.has(`${threadId}:${item.item_id}`),
+  );
+  const index = Math.max(0, items.findIndex((item) => item.item_id === noticeSelection.get(threadId)));
+  return { items, index, threadId };
+}
+function renderAsyncNotice() {
+  const { items, index, threadId } = noticePage();
+  const panel = $("asyncNotice"), body = $("asyncNoticeText");
+  panel.hidden = !items.length;
+  if (renderedNotice && (panel.hidden || renderedNotice.threadId !== threadId)) {
+    body.replaceChildren();
+    renderedNotice = null;
+  }
+  if (panel.hidden) {
+    if (expandedNoticeThread === threadId) expandedNoticeThread = null;
+    return;
+  }
+  const expanded = expandedNoticeThread === threadId;
+  $("asyncNoticeToggle").setAttribute("aria-expanded", String(expanded));
+  $("asyncNoticeCount").textContent = String(items.length);
+  $("asyncNoticeActions").hidden = body.hidden = !expanded;
+  if (!expanded) return;
+  const item = items[index];
+  noticeSelection.set(threadId, item.item_id);
+  $("asyncNoticePosition").textContent = `${index + 1}/${items.length}`;
+  $("asyncNoticePrev").disabled = index === 0;
+  $("asyncNoticeNext").disabled = index === items.length - 1;
+  const cwd = state.current?.cwd;
+  if (renderedNotice?.itemId === item.item_id && renderedNotice?.text === item.text &&
+      renderedNotice?.cwd === cwd) return;
+  body.replaceChildren(markdownNode(item.text, markdownOptions(threadId)));
+  renderedNotice = { threadId, itemId: item.item_id, text: item.text, cwd };
+  body.scrollTop = 0;
+}
+function stepAsyncNotice(delta) {
+  const { items, index, threadId } = noticePage();
+  if (!items[index + delta]) return;
+  noticeSelection.set(threadId, items[index + delta].item_id);
+  renderAsyncNotice();
+}
 const answeredAsyncQuestions = new Set();
 let collapsedAsyncQuestionKey = null;
 let asyncQuestionStateVersion = 0;
 let asyncQuestionBusy = false;
+let asyncQuestionError = "";
 let renderedAsyncQuestionKey = null;
 
 function currentAsyncQuestion() {
@@ -880,6 +954,7 @@ function currentAsyncQuestion() {
   );
 }
 function renderAsyncQuestion() {
+  renderAsyncNotice();
   const question = currentAsyncQuestion();
   const panel = $("asyncQuestionPanel"),
     restore = $("asyncQuestionRestoreBtn");
@@ -892,6 +967,7 @@ function renderAsyncQuestion() {
   }
   if (renderedAsyncQuestionKey !== key) {
     renderedAsyncQuestionKey = key;
+    asyncQuestionError = "";
     const fields = $("asyncQuestionFields");
     fields.replaceChildren();
     for (const [index, item] of question.questions.entries()) {
@@ -937,21 +1013,45 @@ function renderAsyncQuestion() {
   const mode = asyncQuestionReplyMode(question.turn_id, active);
   $("asyncQuestionState").textContent = asyncQuestionBusy
     ? tr("asyncQuestionBusy")
+    : asyncQuestionError
+      ? asyncQuestionError
     : !currentThreadWritable()
       ? tr("asyncQuestionReadOnly")
       : mode === "changed"
         ? tr("asyncQuestionChanged")
         : "";
+  $("asyncQuestionState").classList.toggle("error", Boolean(asyncQuestionError));
   const submit = $("asyncQuestionSubmitBtn");
   submit.textContent = tr(mode === "steer" ? "asyncQuestionSteer" : "asyncQuestionNewTurn");
   submit.disabled = asyncQuestionBusy || !currentThreadWritable() || mode === "changed";
+  $("asyncQuestionDismissBtn").disabled = asyncQuestionBusy;
 }
 async function refreshAsyncQuestions(threadId) {
   const version = asyncQuestionStateVersion;
   const result = await command({ command: "async_questions", thread_id: threadId }, false);
   if (!snapshotIsCurrent(version, asyncQuestionStateVersion, threadId, state.current?.id)) return;
+  asyncNoticesByThread.set(threadId, Array.isArray(result.notices) ? result.notices : []);
+  const previous = asyncQuestionsByThread.get(threadId) || [];
   asyncQuestionsByThread.set(threadId, Array.isArray(result.questions) ? result.questions : []);
+  if (pinLayout.show_priority && (previous.length || result.questions?.length)) renderProjects();
   renderAsyncQuestion();
+}
+let asyncQuestionRefreshTimer = null;
+function scheduleAsyncQuestionRefresh() {
+  clearTimeout(asyncQuestionRefreshTimer);
+  asyncQuestionRefreshTimer = null;
+  if (!state.current?.id || state.current.projectless_draft || document.hidden) return;
+  const threadId = state.current.id;
+  asyncQuestionRefreshTimer = setTimeout(
+    async () => {
+      asyncQuestionRefreshTimer = null;
+      if (state.current?.id === threadId) {
+        await refreshAsyncQuestions(threadId).catch(() => {});
+        scheduleAsyncQuestionRefresh();
+      }
+    },
+    state.activeTurnId ? 20_000 : 90_000,
+  );
 }
 async function submitAsyncQuestion(event) {
   event.preventDefault();
@@ -969,6 +1069,8 @@ async function submitAsyncQuestion(event) {
     ).trim();
   });
   if (answers.some((answer) => !answer)) {
+    asyncQuestionError = tr("asyncQuestionAnswerRequired");
+    renderAsyncQuestion();
     fields
       .find((field, index) => !answers[index])
       ?.querySelector("textarea")
@@ -976,6 +1078,7 @@ async function submitAsyncQuestion(event) {
     return;
   }
   asyncQuestionBusy = true;
+  asyncQuestionError = "";
   renderAsyncQuestion();
   try {
     await command(
@@ -990,12 +1093,35 @@ async function submitAsyncQuestion(event) {
       false,
     );
     answeredAsyncQuestions.add(`${threadId}:${question.item_id}`);
+    if (pinLayout.show_priority) renderProjects();
     asyncQuestionStateVersion++;
     if (state.current?.id === threadId) renderAsyncQuestion();
     scheduleEventRefresh(threadId, true);
   } catch (error) {
+    asyncQuestionError = error.message || String(error);
     await Promise.allSettled([refreshActivity(), refreshAsyncQuestions(threadId)]);
     throw error;
+  } finally {
+    asyncQuestionBusy = false;
+    renderAsyncQuestion();
+  }
+}
+
+async function dismissAsyncQuestion() {
+  const question = currentAsyncQuestion();
+  if (!question || asyncQuestionBusy || !state.current) return;
+  const threadId = state.current.id;
+  asyncQuestionBusy = true;
+  renderAsyncQuestion();
+  try {
+    await command(
+      { command: "async_question_dismiss", thread_id: threadId, item_id: question.item_id },
+      false,
+    );
+    answeredAsyncQuestions.add(`${threadId}:${question.item_id}`);
+    if (pinLayout.show_priority) renderProjects();
+    asyncQuestionStateVersion++;
+    if (state.current?.id === threadId) renderAsyncQuestion();
   } finally {
     asyncQuestionBusy = false;
     renderAsyncQuestion();
@@ -1016,7 +1142,10 @@ function renderGoalPanel() {
   panel.hidden = !expanded;
   restore.hidden = !goal || expanded;
   restore.setAttribute("aria-expanded", String(expanded));
-  if (!goal) return;
+  if (!goal) {
+    expandedGoalThreadId = null;
+    return;
+  }
   $("goalRestorePreview").textContent = goal.objective || "";
   const status = goal.status || "active",
     statusKey =
@@ -1052,12 +1181,14 @@ function renderGoalPanel() {
   toggle.hidden = !canPause && !canResume;
   toggle.disabled = state.goalBusy || !currentThreadWritable();
   toggle.textContent = tr(canPause ? "pauseGoal" : "resumeGoal");
-  $("goalEditBtn").disabled = state.goalBusy || !currentThreadWritable();
+  $("goalEditBtn").disabled = toggle.disabled;
+  $("goalDeleteBtn").hidden = status !== "paused";
+  $("goalDeleteBtn").disabled = toggle.disabled;
   $("goalActionHelp").textContent = tr(
     canPause ? "pauseGoalHelp" : canResume ? "resumeGoalHelp" : "goalReadOnlyHelp",
   );
 }
-async function setThreadGoal(change, successKey) {
+async function updateThreadGoal(request, successKey) {
   if (!state.current || !state.threadGoal || state.goalBusy) return;
   requireCurrentThreadWriter();
   const threadId = state.current.id;
@@ -1066,7 +1197,7 @@ async function setThreadGoal(change, successKey) {
   renderGoalPanel();
   try {
     const result = await command(
-      { command: "thread_goal_set", thread_id: threadId, ...change },
+      { ...request, thread_id: threadId },
       false,
     );
     if (snapshotIsCurrent(version, goalStateVersion, threadId, state.current?.id)) {
@@ -1074,7 +1205,7 @@ async function setThreadGoal(change, successKey) {
       state.threadGoal = result.goal || null;
       renderGoalPanel();
     }
-    notify(tr(successKey));
+    if (state.current?.id === threadId) notify(tr(successKey));
   } finally {
     state.goalBusy = false;
     renderGoalPanel();
@@ -1129,9 +1260,12 @@ async function loadProjects({ restoreSession = true } = {}) {
   const r = await command({ command: "projects", include_archived: $("archived").checked }, false);
   if (version !== projectsLoadVersion) return;
   state.projects = r.projects || [];
-  state.projectThreads.clear();
   state.projectLoadGeneration += 1;
   const knownPaths = new Set(state.projects.map((project) => project.path));
+  for (const [path, page] of state.projectThreads) {
+    if (!knownPaths.has(path) || page.includeArchived !== $("archived").checked)
+      state.projectThreads.delete(path);
+  }
   let removedStalePath = false;
   for (const path of state.expanded) {
     if (knownPaths.has(path)) continue;
@@ -1216,10 +1350,58 @@ async function loadInitialView() {
   if (state.current?.id === requestedId) await revealSessionProject(state.current);
   preloadExpandedProjectThreads();
 }
+let pinLayout = {};
+let pinTasks = [];
+let priorityRows = [];
+let unreadRows = [];
+const attentionEnabled = () => pinLayout.show_priority || pinLayout.show_unread;
+let priorityTimer = null;
+let priorityLoading = false;
+let priorityDirty = false;
+let priorityError = false;
+
+
+function refreshPriority() {
+  if (!attentionEnabled()) return;
+  if (priorityLoading) {
+    priorityDirty = true;
+    return;
+  }
+  if (priorityTimer) return;
+  priorityTimer = setTimeout(async () => {
+    priorityTimer = null;
+    if (!attentionEnabled()) return;
+    priorityLoading = true;
+    priorityError = false;
+    if (!priorityRows.length) renderProjects();
+    try {
+      const result = await command({ command: "thread_priority" }, false);
+      priorityRows = result.threads || [];
+      unreadRows = result.unread || [];
+    } catch {
+      priorityError = true;
+    } finally {
+      priorityLoading = false;
+      if (attentionEnabled()) renderProjects();
+      if (priorityDirty) {
+        priorityDirty = false;
+        refreshPriority();
+      }
+    }
+  }, 200);
+}
+
+let pinRevision = 0;
+let pinsCollapsed = localStorage.getItem("sidebar.pinsCollapsed") === "1";
 async function loadPins() {
+  const revision = ++pinRevision;
   try {
     const result = await command({ command: "thread_pins" }, false),
       ids = Array.isArray(result.thread_ids) ? result.thread_ids : [];
+    if (revision !== pinRevision) return;
+    pinLayout = result.layout || {};
+    refreshPriority();
+    if (Array.isArray(result.automations)) pinTasks = result.automations;
     state.pinAvailable = Boolean(result.available);
     state.pinnedIds = new Set(ids);
     const returned = new Map(
@@ -1244,9 +1426,7 @@ async function loadPins() {
       );
     }
   } catch {
-    state.pinAvailable = false;
-    state.pinnedIds.clear();
-    state.pinnedThreads = [];
+    // Keep the last confirmed pins until the next successful refresh.
   }
 }
 async function loadProjectThreads(project, offset = 0) {
@@ -1269,6 +1449,8 @@ async function loadProjectThreads(project, offset = 0) {
       return [];
     const prior = offset ? state.projectThreads.get(project.path)?.threads || [] : [];
     state.projectThreads.set(project.path, {
+      generation,
+      includeArchived,
       threads: prior.concat(
         (r.threads || []).map((thread) => ({ ...thread, project_path: project.path })),
       ),
@@ -1286,7 +1468,7 @@ async function loadProjectThreads(project, offset = 0) {
 }
 function preloadExpandedProjectThreads() {
   const projects = state.projects.filter(
-    (project) => state.expanded.has(project.path) && !state.projectThreads.has(project.path),
+    (project) => state.expanded.has(project.path) && state.projectThreads.get(project.path)?.generation !== state.projectLoadGeneration,
   );
   let next = 0;
   const worker = async () => {
@@ -1304,9 +1486,11 @@ async function toggleProject(project, autoOpen = false) {
     return;
   }
   setProjectExpanded(project.path, true);
-  let threads = state.projectThreads.get(project.path)?.threads;
-  if (!threads) threads = await loadProjectThreads(project);
-  else renderProjects();
+  const page = state.projectThreads.get(project.path);
+  renderProjects();
+  const threads = page?.generation === state.projectLoadGeneration
+    ? page.threads
+    : await loadProjectThreads(project);
   if (autoOpen && !state.current && threads.length) await openThread(threads[0]);
 }
 async function toggleThreadPin(thread) {
@@ -1349,6 +1533,54 @@ function completedTurnRunState(turn) {
   if (turn?.status === "failed" || turn?.error) return "failed";
   if (["inProgress", "active"].includes(turn?.status)) return "active";
   return "completed";
+}
+const turnErrorsByThread = new Map();
+const dismissedTurnErrors = new Map();
+let turnErrorVersion = 0;
+function turnErrorMessage(error) {
+  const message = typeof error?.message === "string" ? error.message.trim() : "";
+  const code = typeof error?.codexErrorInfo === "string" ? error.codexErrorInfo : "";
+  return (message || code || tr("notificationRunFailed")).slice(0, 2000);
+}
+function renderTurnError() {
+  const threadId = state.current?.id;
+  const entry = turnErrorsByThread.get(threadId);
+  const key = entry && `${entry.turnId}:${entry.message}:${entry.willRetry}`;
+  const visible = entry && dismissedTurnErrors.get(threadId) !== key;
+  $("turnErrorBanner").hidden = !visible;
+  $("turnErrorStopBtn").hidden = !visible || !entry.willRetry || !state.activeTurnId;
+  if (visible)
+    $("turnErrorText").textContent = tr(
+      entry.willRetry ? "turnRetryingError" : "turnStoppedError",
+      { error: entry.message },
+    );
+}
+function setTurnError(threadId, turnId, error, willRetry) {
+  if (!threadId) return;
+  const message = turnErrorMessage(error);
+  const previous = turnErrorsByThread.get(threadId);
+  if (
+    previous?.turnId === turnId &&
+    previous.message === message &&
+    previous.willRetry === willRetry
+  )
+    return;
+  turnErrorsByThread.set(threadId, { turnId, message, willRetry });
+  turnErrorVersion++;
+  if (state.current?.id === threadId) renderTurnError();
+}
+function clearTurnError(threadId) {
+  if (!turnErrorsByThread.delete(threadId)) return;
+  dismissedTurnErrors.delete(threadId);
+  turnErrorVersion++;
+  if (state.current?.id === threadId) renderTurnError();
+}
+async function refreshLastTurnError(threadId) {
+  const version = turnErrorVersion;
+  const result = await command({ command: "thread_last_error", thread_id: threadId }, false);
+  if (!snapshotIsCurrent(version, turnErrorVersion, threadId, state.current?.id)) return;
+  if (result.status === "failed" && result.error)
+    setTurnError(threadId, result.turn_id, result.error, false);
 }
 function knownThread(threadId) {
   return (
@@ -1893,6 +2125,15 @@ function threadRow(thread) {
   button.innerHTML = '<div class="thread-name"></div><div class="thread-meta"></div>';
   const name = document.createElement("span");
   name.textContent = thread.title || thread.id;
+  if (thread.compressed ?? thread.rollout_path?.endsWith(".jsonl.zst")) {
+    const marker = document.createElement("span");
+    marker.className = "thread-compressed";
+    marker.textContent = "🗜︎";
+    marker.title = tr("compressedHistory");
+    marker.setAttribute("role", "img");
+    marker.setAttribute("aria-label", marker.title);
+    name.prepend(marker);
+  }
   button.children[0].appendChild(name);
   const runState =
     state.threadRunStates.get(thread.id) ||
@@ -1912,6 +2153,10 @@ function threadRow(thread) {
     button.children[0].appendChild(indicator);
   }
   button.children[1].textContent = `${thread.git_branch || tr("noBranch")} · ${timeText(thread.updated_at_ms, getLanguage() === "zh" ? "zh-CN" : "en")}${thread.archived ? ` · ${tr("archived")}` : ""}`;
+  if (thread.priority) {
+    const label = { waiting: "pinWaiting", active: "modelRunning", unread: "pinUnread" };
+    button.children[1].prepend(tr(label[thread.priority]) + " · ");
+  }
   button.onclick = () => openThread(thread);
   content.appendChild(button);
   if (state.pinAvailable && !thread.archived) {
@@ -1971,8 +2216,9 @@ function updateSessionHash(threadId, replace = false) {
   window.history[replace ? "replaceState" : "pushState"](null, "", hash);
 }
 async function revealSessionProject(thread) {
-  if (state.pinnedIds.has(thread.id)) return renderProjects();
   const project = pinnedProject(thread);
+  if (!pinLayout.hide_pinned && state.pinnedIds.has(thread.id))
+    return renderProjects();
   if (!project) return renderProjects();
   if (project.section_path) setProjectExpanded(project.section_path, true);
   setProjectExpanded(project.path, true);
@@ -2011,7 +2257,14 @@ function renderProjects() {
   viewButton.title = viewLabel;
   closeThreadArchiveSwipe();
   root.textContent = "";
-  const pinned = state.pinnedThreads.filter((thread) => threadMatches(thread, q));
+  const { folders, tasks } = pinContents(state.projects, pinTasks, pinLayout);
+  const matchesProject = (p) =>
+    `${p.kind === "chats" ? tr("chats") : p.name} ${p.kind === "chats" ? "" : p.path}`
+      .toLowerCase().includes(q) ||
+    state.projectThreads.get(p.path)?.threads.some((t) => (pinLayout.hide_pinned || !state.pinnedIds.has(t.id)) && threadMatches(t, q));
+  const visibleFolders = folders.filter(matchesProject);
+  const visibleTasks = tasks.filter((task) => task.name.toLowerCase().includes(q));
+  const pinned = pinLayout.hide_pinned ? [] : state.pinnedThreads.filter((thread) => threadMatches(thread, q));
   const recentThreads = recent
     ? recentSidebarThreads(
         state.recentThreads.filter((item) => threadMatches(item, q)),
@@ -2019,17 +2272,103 @@ function renderProjects() {
       )
     : null;
   const visiblePinned = recentThreads?.pinned || pinned;
-  if (visiblePinned.length) {
+  const pinnedIds = new Set(visiblePinned.map((thread) => thread.id));
+  const matchesAttention = (thread) => !pinnedIds.has(thread.id) && threadMatches(thread, q);
+  const waiting = new Map();
+  if (pinLayout.show_priority) {
+    for (const [id, questions] of asyncQuestionsByThread) {
+      if (!questions.some((item) => !answeredAsyncQuestions.has(id + ":" + item.item_id))) continue;
+      const row = priorityRows.find((t) => t.id === id) || unreadRows.find((t) => t.id === id) ||
+        (state.current?.id === id ? state.current : state.recentThreads.find((t) => t.id === id));
+      if (row && !row.archived) waiting.set(id, { ...row, priority: "waiting" });
+    }
+  }
+  const priority = pinLayout.show_priority
+    ? [...waiting.values(), ...priorityRows.filter((t) => !waiting.has(t.id))].filter(matchesAttention) : [];
+  const unread = pinLayout.show_unread
+    ? unreadRows.filter((t) => !waiting.has(t.id) && matchesAttention(t)) : [];
+  const pinCount = visiblePinned.length + visibleFolders.length + visibleTasks.length + priority.length + unread.length;
+  if (pinCount || (!q && state.pinAvailable)) {
     const section = document.createElement("section"),
       heading = document.createElement("div"),
+      toggle = document.createElement("button"),
+      more = document.createElement("button"),
       list = document.createElement("div");
     section.className = "pinned-section";
     heading.className = "pinned-heading";
-    heading.innerHTML = '<span class="pinned-title"></span><span class="pinned-count"></span>';
-    heading.children[0].textContent = tr("pinnedSessions");
-    heading.children[1].textContent = `${visiblePinned.length}`;
+    toggle.className = "pin-toggle";
+    toggle.innerHTML = '<span></span><span></span><span class="pinned-count"></span>';
+    toggle.children[1].textContent = tr("pinnedSessions");
+    toggle.children[2].textContent = String(pinCount);
     list.className = "pinned-threads";
+    const sync = (collapsed) => {
+      list.hidden = collapsed;
+      toggle.children[0].textContent = list.hidden ? "▸" : "▾";
+      toggle.setAttribute("aria-expanded", String(!list.hidden));
+    };
+    sync(pinsCollapsed && !q);
+    toggle.disabled = !pinCount && !attentionEnabled();
+    toggle.onclick = () => {
+      sync(!list.hidden);
+      if (!q) {
+        pinsCollapsed = list.hidden;
+        localStorage.setItem("sidebar.pinsCollapsed", pinsCollapsed ? "1" : "0");
+      }
+    };
+    more.className = "pin-options";
+    more.textContent = "⋯";
+    more.title = tr("editPins");
+    more.setAttribute("aria-label", more.title);
+    more.onclick = () => editPins({
+      layout: pinLayout, tr,
+      save: async (layout) => {
+        const result = await command({ command: "pin_layout_set", layout }, false);
+        pinRevision++;
+        pinLayout = result.layout;
+        refreshPriority();
+        renderProjects();
+      },
+    });
+    heading.append(toggle, more);
     for (const thread of visiblePinned) list.appendChild(threadRow(thread));
+    function appendGroup(key, label, rows) {
+      const storageKey = "sidebar." + key + "Collapsed";
+      const group = document.createElement("details"), title = document.createElement("summary");
+      group.className = "priority-group";
+      group.open = localStorage.getItem(storageKey) !== "1" || Boolean(q);
+      title.textContent = tr(label) + " · " +
+        (priorityLoading && !rows.length ? tr("loading") : rows.length);
+      group.append(title);
+      group.ontoggle = () => {
+        if (!q && group.isConnected) {
+          localStorage.setItem(storageKey, group.open ? "0" : "1");
+        }
+      };
+      if (priorityError) {
+        const retry = document.createElement("button");
+        retry.textContent = tr("pinRetry");
+        retry.onclick = refreshPriority;
+        group.append(retry);
+      }
+      for (const thread of rows)
+        group.append(threadRow({ ...thread, pinned: state.pinnedIds.has(thread.id) }));
+      list.append(group);
+    }
+    if (pinLayout.show_priority) appendGroup("priority", "pinPriority", priority);
+    if (pinLayout.show_unread) appendGroup("unread", "pinUnread", unread);
+    for (const task of visibleTasks) {
+      const button = document.createElement("button");
+      button.className = "thread pinned-task";
+      button.textContent = "◷ " + task.name;
+      const status = document.createElement("small");
+      status.textContent = !task.thread_id ? tr("pinNoRun") :
+        tr(task.status === "PAUSED" ? "goalPaused" : "pinScheduled");
+      button.append(status);
+      button.disabled = !task.thread_id;
+      button.onclick = () => run(() => openSessionById(task.thread_id));
+      list.append(button);
+    }
+    for (const folder of visibleFolders) list.append(projectNode(folder));
     section.append(heading, list);
     root.appendChild(section);
   }
@@ -2037,7 +2376,7 @@ function renderProjects() {
     const list = document.createElement("div");
     list.className = "recent-threads";
     for (const thread of recentThreads.recent) list.appendChild(threadRow(thread));
-    if (!list.childElementCount && !visiblePinned.length) {
+    if (!list.childElementCount && !pinCount) {
       const empty = document.createElement("div");
       empty.className = "empty";
       empty.style.padding = "12px";
@@ -2047,15 +2386,7 @@ function renderProjects() {
     root.appendChild(list);
     return;
   }
-  const matchingProjects = state.projects.filter(
-    (p) =>
-      `${p.kind === "chats" ? tr("chats") : p.name} ${p.kind === "chats" ? "" : p.path}`
-        .toLowerCase()
-        .includes(q) ||
-      state.projectThreads
-        .get(p.path)
-        ?.threads.some((t) => !state.pinnedIds.has(t.id) && threadMatches(t, q)),
-  );
+  const matchingProjects = state.projects.filter((p) => !folders.includes(p) && matchesProject(p));
   const sectionParents = state.projects.filter(
     (section) =>
       section.kind === "section" &&
@@ -2064,8 +2395,8 @@ function renderProjects() {
   const projects = [
     ...new Map([...matchingProjects, ...sectionParents].map((p) => [p.path, p])).values(),
   ];
-  if (!projects.length && !pinned.length) {
-    root.innerHTML = `<div class="empty" style="padding:12px">${tr("noMatchingProjects")}</div>`;
+  if (!projects.length && !pinCount) {
+    root.insertAdjacentHTML("beforeend", `<div class="empty" style="padding:12px">${tr("noMatchingProjects")}</div>`);
     return;
   }
   function projectNode(p, children = []) {
@@ -2084,7 +2415,7 @@ function renderProjects() {
       '<span class="chevron"></span><span class="project-name"></span><span class="project-count"></span>';
     button.children[0].textContent = state.expanded.has(p.path) ? "▾" : "▸";
     button.children[1].textContent = p.kind === "chats" ? tr("chats") : p.name;
-    const pinnedCount = state.pinnedThreads.filter(
+    const pinnedCount = pinLayout.hide_pinned ? 0 : state.pinnedThreads.filter(
       (thread) => pinnedProject(thread)?.path === p.path,
     ).length;
     button.children[2].textContent = `${Math.max(0, p.thread_count - pinnedCount) + children.length}`;
@@ -2099,15 +2430,27 @@ function renderProjects() {
       create.title = tr("createInProject", { project: p.name });
       create.setAttribute("aria-label", create.title);
       create.onclick = () => showCreateDialog(p);
-      head.appendChild(create);
+      const more = document.createElement("button");
+      more.className = "project-add project-options";
+      more.textContent = "⋯";
+      more.title = tr("projectOptions");
+      more.setAttribute("aria-label", more.title + " · " + p.name);
+      more.onclick = () => projectPinMenu(more, p, pinLayout.pinned_projects?.includes(p.path), tr,
+        async (pinned) => {
+          const result = await command({ command: "project_pin", project_path: p.path, pinned }, false);
+          pinRevision++;
+          pinLayout = result.layout;
+          renderProjects();
+        });
+      head.append(more, create);
     }
     wrap.appendChild(head);
     const list = document.createElement("div");
     list.className = "project-threads";
     list.hidden = !state.expanded.has(p.path);
     const data = state.projectThreads.get(p.path);
-    if (!data && p.thread_count > 0) {
-      list.innerHTML = `<div class="empty" style="padding:8px">${tr("loadingSessions")}</div>`;
+    if (!data && p.thread_count > pinnedCount) {
+      list.insertAdjacentHTML("beforeend", `<div class="empty" style="padding:8px">${tr("loadingSessions")}</div>`);
     } else if (data) {
       const creation = state.threadCreationJobs.get(p.path);
       if (creation) {
@@ -2118,7 +2461,7 @@ function renderProjects() {
         list.appendChild(placeholder);
       }
       for (const t of data.threads) {
-        if (!state.pinnedIds.has(t.id)) list.appendChild(threadRow(t));
+        if ((pinLayout.hide_pinned || !state.pinnedIds.has(t.id))) list.appendChild(threadRow(t));
       }
       if (data.threads.length < data.available) {
         const more = document.createElement("button");
@@ -2237,6 +2580,7 @@ function openProjectlessDraft() {
   closePanels();
   setThreadHeaderExpanded(false);
   if (previous) {
+    cancelComposerPromptEdit();
     saveDraft(previous.id, $("messageText").value, true);
     state.attachmentDrafts.set(previous.id, state.composerAttachments);
     if (state.composerReference) state.referenceDrafts.set(previous.id, state.composerReference);
@@ -2334,7 +2678,9 @@ async function createThread(worktree) {
   }
 }
 let forkSource = null;
+const pendingForks = new Set();
 function showForkDialog(threadId, turnId) {
+  if (pendingForks.has(threadId)) return notify(tr("forkBackground"));
   forkSource = { threadId, turnId };
   $("forkProgress").textContent = "";
   $("forkDialog").hidden = false;
@@ -2348,39 +2694,39 @@ function closeForkDialog() {
 async function forkThread(worktree) {
   if (!forkSource) return;
   const { threadId, turnId } = forkSource;
-  const buttons = [$("forkCurrentBtn"), $("forkWorktreeBtn"), $("forkCancelBtn")];
-  buttons.forEach((button) => (button.disabled = true));
-  $("forkProgress").textContent = tr(worktree ? "creatingWorktree" : "creatingSession");
+  if (pendingForks.has(threadId)) return;
+  pendingForks.add(threadId);
+  closeForkDialog();
+  notify(tr(worktree ? "creatingWorktreeBackground" : "forkBackground"));
   try {
+    const started = await command(
+      { command: "thread_fork_start", thread_id: threadId, last_turn_id: turnId, worktree },
+      false,
+    );
+    const deadline = Date.now() + 10 * 60 * 1000;
     let result;
-    if (worktree) {
-      const started = await command(
-        { command: "thread_fork_start", thread_id: threadId, last_turn_id: turnId },
-        false,
-      );
-      const deadline = Date.now() + 10 * 60 * 1000;
-      $("forkDialog").hidden = true;
-      notify(tr("creatingWorktreeBackground"));
-      do {
-        await new Promise((resolve) => setTimeout(resolve, 900));
+    do {
+      await new Promise((resolve) => setTimeout(resolve, 750));
+      try {
         result = await command({ command: "thread_fork_status", job_id: started.job_id }, false);
-      } while (result.status === "running" && Date.now() < deadline);
-      if (result.status === "running") throw new Error(tr("creatingWorktreeTimeout"));
-    } else {
-      result = await command(
-        { command: "thread_fork", thread_id: threadId, last_turn_id: turnId, worktree: false },
-        false,
-      );
-    }
-    await loadProjects({ restoreSession: false });
-    await openThread(result.thread);
-    await revealSessionProject(result.thread);
+      } catch (error) {
+        if (!error.transport) throw error;
+        result = { status: "running" };
+      }
+    } while (result.status === "running" && Date.now() < deadline);
+    if (result.status === "running") throw new Error(tr("forkUnconfirmed"));
+    const fork = result.thread;
+    if (state.current?.id === threadId) await openThread(fork);
+    void loadProjects({ restoreSession: false }).then(async () => {
+      if (state.current?.id !== fork.id) return;
+      await revealSessionProject(fork);
+      const project = pinnedProject(fork);
+      if (project && !state.projectThreads.get(project.path)?.threads.some((t) => t.id === fork.id))
+        await loadProjectThreads(project);
+    }).catch((error) => notify(error.message, true));
     notify(tr(worktree ? "forkedWorktree" : "forkedCurrent"));
   } finally {
-    forkSource = null;
-    $("forkDialog").hidden = true;
-    $("forkProgress").textContent = "";
-    buttons.forEach((button) => (button.disabled = false));
+    pendingForks.delete(threadId);
   }
 }
 const MAX_COMPOSER_ATTACHMENTS = 6;
@@ -2392,6 +2738,11 @@ let voiceStream = null;
 let voiceChunks = [];
 let voiceLimitTimer = null;
 let voiceTranscribing = false;
+let voiceSegmentTimer = null;
+let voiceSession = null;
+let voiceLevelTimer = null;
+let voiceAudioContext = null;
+const VOICE_SEGMENT_MS = 2000;
 function audioTranscriptionCapability() {
   return state.serverCapabilities?.audio_transcription || null;
 }
@@ -2410,6 +2761,7 @@ function syncVoiceCapability() {
     busy =
       submitting ||
       voiceTranscribing ||
+      Boolean(state.composerPromptEdit) ||
       !currentThreadQueueable() ||
       Boolean(state.current?.projectless_draft);
   button.classList.toggle("unavailable", unavailable);
@@ -2434,7 +2786,7 @@ function bytesBase64(bytes) {
     binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
   return btoa(binary);
 }
-async function pcmAudio(blob) {
+async function pcmAudio(blob, tailSilence = true) {
   const AudioContextClass = window.AudioContext || window.webkitAudioContext;
   if (!AudioContextClass) throw new Error(tr("audioDecodeUnavailable"));
   const context = new AudioContextClass();
@@ -2449,7 +2801,7 @@ async function pcmAudio(blob) {
   if (!decoded.length || decoded.duration > MAX_VOICE_SECONDS + 1)
     throw new Error(tr("voiceTooLarge"));
   const speechSamples = Math.ceil(decoded.duration * TRANSCRIPTION_SAMPLE_RATE),
-    silenceSamples = Math.round(TRANSCRIPTION_SAMPLE_RATE * 0.8),
+    silenceSamples = tailSilence ? Math.round(TRANSCRIPTION_SAMPLE_RATE * 0.8) : 0,
     samples = new Int16Array(speechSamples + silenceSamples),
     channels = Array.from({ length: decoded.numberOfChannels }, (_, index) =>
       decoded.getChannelData(index),
@@ -2481,8 +2833,9 @@ function insertComposerText(text) {
     suffix = textarea.value.slice(end) && !/^\s/.test(textarea.value.slice(end)) ? " " : "",
     insertion = `${prefix}${text.trim()}${suffix}`;
   textarea.setRangeText(insertion, start, end, "end");
-  saveDraft(state.current?.id, textarea.value);
+  if (!state.composerPromptEdit) saveDraft(state.current?.id, textarea.value);
   resizeComposerTextarea();
+  syncSubmitAction();
   textarea.focus({ preventScroll: true });
 }
 function insertTranscription(text) {
@@ -2565,6 +2918,7 @@ function renderTemporaryMessages() {
   const root = $("temporaryMessages"),
     temporary = state.subagentConversation || state.temporaryThread,
     readOnly = temporary?.kind === "subagent" || temporary?.kind === "subagent-picker";
+  renderSubagentPrompts($("subagentPrompts"), state.subagentConversation, tr);
   root.replaceChildren();
   $("temporaryPanel").classList.toggle("read-only", readOnly);
   $("temporaryComposer").hidden = readOnly;
@@ -2587,6 +2941,29 @@ function renderTemporaryMessages() {
   $("temporaryReferenceText").textContent = temporary?.selection?.text || "";
   $("temporaryReferenceText").title = temporary?.selection?.text || "";
   if (!temporary) return;
+  if (!readOnly && (temporary.creating || temporary.error)) {
+    const status = document.createElement("div");
+    status.className = temporary.error ? "error" : "loading-state";
+    status.textContent = temporary.error || tr("temporaryCreating");
+    root.appendChild(status);
+    if (temporary.error) {
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.textContent = tr("temporaryRetry");
+      retry.onclick = () =>
+        run(() =>
+          createTemporaryThread(
+            temporary.sourceThreadId,
+            temporary.sourceTurnId,
+            temporary.selection,
+          ),
+        );
+      root.appendChild(retry);
+    }
+    $("temporarySendBtn").disabled = true;
+    return;
+  }
+  $("temporarySendBtn").disabled = false;
   if (readOnly) {
     if (temporary.kind === "subagent-picker") {
       const picker = document.createElement("div"),
@@ -2616,7 +2993,11 @@ function renderTemporaryMessages() {
       const status = document.createElement("div");
       status.className = "error";
       status.textContent = temporary.error;
-      root.appendChild(status);
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.textContent = tr("temporaryRetry");
+      retry.onclick = () => run(() => openSubagentTarget(temporary));
+      root.append(status, retry);
       return;
     }
     if (temporary.hasMore) {
@@ -2671,11 +3052,8 @@ function resizeTemporaryTextarea() {
   const textarea = $("temporaryText");
   if (!textarea) return;
   const minimum = window.matchMedia("(max-width: 800px)").matches ? 56 : 44;
-  textarea.style.height = `${minimum}px`;
-  const limit = Math.min(320, (window.visualViewport?.height || window.innerHeight) * 0.34),
-    height = Math.min(Math.max(minimum, textarea.scrollHeight), limit);
-  textarea.style.height = `${Math.ceil(height)}px`;
-  textarea.style.overflowY = textarea.scrollHeight > height + 1 ? "auto" : "hidden";
+  const limit = Math.min(320, (window.visualViewport?.height || window.innerHeight) * 0.34);
+  fitComposerText(textarea, minimum, limit);
 }
 
 function syncTemporaryForCurrent() {
@@ -2750,6 +3128,7 @@ async function openSubagentTarget(target) {
       { latest: true },
     );
     if (state.subagentConversation !== conversation) return;
+    conversation.parentPrompts = result.parent_prompts || [];
     conversation.messages = result.messages;
     conversation.before = result.page.before;
     conversation.hasMore = result.page.has_more;
@@ -2813,7 +3192,12 @@ function scheduleSubagentConversationRefresh(threadId, delay = 280) {
 
 async function refreshSubagentConversation(threadId) {
   const conversation = state.subagentConversation;
-  if (!conversation || conversation.id !== threadId || conversation.followTail === false) return;
+  const root = $("temporaryMessages");
+  const canRefresh = () => state.subagentConversation === conversation &&
+    !conversation.loading && !conversation.error && conversation.followTail !== false &&
+    root.scrollHeight - root.scrollTop - root.clientHeight < 48;
+  if (!conversation || conversation.id !== threadId || !canRefresh()) return;
+  const version = conversation.refreshVersion = (conversation.refreshVersion || 0) + 1;
   const result = requireMessagePage(
     await command(
       { command: "subagent_messages", thread_id: threadId, before: null, limit: 30 },
@@ -2821,7 +3205,12 @@ async function refreshSubagentConversation(threadId) {
     ),
     { latest: true },
   );
-  if (state.subagentConversation !== conversation) return;
+  if (!canRefresh() || version !== conversation.refreshVersion) return;
+  conversation.parentPrompts = result.parent_prompts || [];
+  if (JSON.stringify(conversation.messages) === JSON.stringify(result.messages)) {
+    renderSubagentPrompts($("subagentPrompts"), conversation, tr);
+    return;
+  }
   conversation.messages = result.messages;
   conversation.before = result.page.before;
   conversation.hasMore = result.page.has_more;
@@ -2832,49 +3221,55 @@ async function refreshSubagentConversation(threadId) {
 async function createTemporaryThread(sourceThreadId, turnId, selection = null) {
   if (!state.current || state.current.id !== sourceThreadId || !turnId)
     throw new Error(tr("chooseSessionError"));
-  if (state.temporaryCreating) return;
   const key = selection
     ? `${sourceThreadId}:${turnId}:selection:${selection.messageIndex}:${selection.text}`
     : `${sourceThreadId}:${turnId}`;
   let temporary = state.temporaryThreads.get(key);
-  state.temporaryCreating = true;
-  try {
-    if (!temporary) {
-      notify(tr("temporaryCreating"));
-      const result = await command(
-        {
-          command: "temporary_thread_create",
-          thread_id: sourceThreadId,
-          last_turn_id: turnId,
-        },
-        false,
-      );
-      temporary = {
-        id: result.thread?.id,
-        sourceThreadId,
-        sourceTurnId: turnId,
-        selection: selection ? { ...selection } : null,
-        draft: "",
-        messages: [],
-        activeTurnId: null,
-        toolSteps: 0,
-        toolStepIds: new Set(),
-      };
-      if (!temporary.id) throw new Error(tr("temporaryCreateFailed"));
-      state.temporaryThreads.set(key, temporary);
-    }
-
-    if (state.current?.id !== sourceThreadId) return false;
-    state.activeTemporaryBySource.set(sourceThreadId, key);
-    state.subagentConversation = null;
-    state.temporaryThread = temporary;
-    $("temporaryText").value = temporary.draft || "";
-    $("temporaryPanelBtn").hidden = false;
+  if (!temporary) {
+    temporary = {
+      id: null,
+      sourceThreadId,
+      sourceTurnId: turnId,
+      selection: selection ? { ...selection } : null,
+      draft: "",
+      messages: [],
+      activeTurnId: null,
+      toolSteps: 0,
+      toolStepIds: new Set(),
+    };
+    state.temporaryThreads.set(key, temporary);
+  }
+  state.activeTemporaryBySource.set(sourceThreadId, key);
+  state.subagentConversation = null;
+  state.temporaryThread = temporary;
+  $("temporaryText").value = temporary.draft || "";
+  $("temporaryPanelBtn").hidden = false;
+  if (temporary.creating) {
     renderTemporaryMessages();
     openTemporaryPanel();
+    return false;
+  }
+  temporary.error = null;
+  temporary.creating = !temporary.id;
+  renderTemporaryMessages();
+  openTemporaryPanel();
+  if (temporary.id) return true;
+  try {
+    const result = await command(
+      { command: "temporary_thread_create", thread_id: sourceThreadId, last_turn_id: turnId },
+      false,
+    );
+    temporary.id = result.thread?.id;
+    if (!temporary.id) throw new Error(tr("temporaryCreateFailed"));
+    temporary.creating = false;
+    if (state.current?.id !== sourceThreadId) return false;
+    if (state.temporaryThread === temporary) renderTemporaryMessages();
     return true;
-  } finally {
-    state.temporaryCreating = false;
+  } catch (error) {
+    temporary.creating = false;
+    temporary.error = error.message;
+    if (state.temporaryThread === temporary) renderTemporaryMessages();
+    throw error;
   }
 }
 
@@ -2882,7 +3277,8 @@ async function sendTemporaryMessage() {
   const temporary = state.temporaryThread,
     textarea = $("temporaryText"),
     text = textarea.value.trim();
-  if (!temporary || !text || temporary.activeTurnId) return;
+  if (!temporary?.id || temporary.creating || temporary.error || !text || temporary.activeTurnId)
+    return;
   if (temporary.sourceThreadId !== state.current?.id) throw new Error(tr("pendingWrongSession"));
   const submissionId = newSubmissionId();
   const requestText =
@@ -2954,44 +3350,17 @@ async function transcribeAudio(audio) {
     syncVoiceCapability();
   }
 }
-async function imageAttachment(file) {
-  if (file.type === "image/gif") {
-    const url = await blobDataUrl(file);
-    if (url.length > MAX_ATTACHMENT_DATA_URL_BYTES) throw new Error(tr("imageTooLarge"));
-    return { type: "image", url, name: file.name || tr("pastedImageName") };
-  }
-  let bitmap;
-  try {
-    bitmap = await createImageBitmap(file);
-  } catch {
-    const url = await blobDataUrl(file);
-    if (url.length > MAX_ATTACHMENT_DATA_URL_BYTES) throw new Error(tr("imageTooLarge"));
-    return { type: "image", url, name: file.name || tr("pastedImageName") };
-  }
-  const scale = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height));
-  const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-  const context = canvas.getContext("2d");
-  context.fillStyle = "#fff";
-  context.fillRect(0, 0, canvas.width, canvas.height);
-  context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-  bitmap.close?.();
-  const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/webp", 0.88));
-  if (!blob) throw new Error(tr("imageReadFailed"));
-  const url = await blobDataUrl(blob);
-  if (url.length > MAX_ATTACHMENT_DATA_URL_BYTES) throw new Error(tr("imageTooLarge"));
-  return { type: "image", url, name: file.name || tr("pastedImageName") };
-}
 function renderComposerAttachments() {
   const tray = $("composerAttachments");
   tray.replaceChildren();
   state.composerAttachments.forEach((attachment, index) => {
     const item = document.createElement("div");
     item.className = `composer-attachment ${attachment.type}`;
-    if (attachment.type === "image") {
+    if (attachment.type === "image" || attachment.type === "uploaded_image") {
       const image = document.createElement("img");
-      image.src = attachment.url;
+      image.src = attachment.type === "uploaded_image"
+        ? "/api/attachment-thumbnail?id=" + encodeURIComponent(attachment.id)
+        : attachment.url;
       image.alt = attachment.name || tr("attachment");
       item.appendChild(image);
     } else if (attachment.type === "pasted_text") {
@@ -3025,6 +3394,14 @@ function renderComposerAttachments() {
         fill.style.width = `${attachment.progress}%`;
         percent.className = "attachment-upload-percent";
         percent.textContent = `${attachment.progress}%`;
+        if (attachment.retry) {
+          const retry = document.createElement("button");
+          retry.type = "button";
+          retry.textContent = tr("retryUpload");
+          retry.title = attachment.error;
+          retry.onclick = () => run(attachment.retry);
+          item.appendChild(retry);
+        }
         progress.append(fill);
         item.append(percent, progress);
       }
@@ -3043,7 +3420,7 @@ function renderComposerAttachments() {
       state.composerAttachments.splice(index, 1);
       renderComposerAttachments();
     };
-    if (attachment.type !== "uploading") item.appendChild(remove);
+    if (attachment.type !== "uploading" || attachment.retry) item.appendChild(remove);
     tray.appendChild(item);
   });
   tray.hidden = !state.composerAttachments.length;
@@ -3088,36 +3465,61 @@ function setComposerReference(reference = null, persist = true) {
   renderComposerReference();
   resizeComposerTextarea();
 }
+async function uploadAttachment(file, pending, image = false) {
+  const render = () => {
+    if (state.composerAttachments.includes(pending)) renderComposerAttachments();
+  };
+  delete pending.retry;
+  delete pending.error;
+  pending.progress ??= 0;
+  render();
+  try {
+    if (image && demoMode) {
+      Object.assign(pending, { type: "image", url: await blobDataUrl(file) });
+      return;
+    }
+    const uploaded = await uploadComposerFile(file, (progress) => {
+      pending.progress = progress;
+      render();
+    });
+    // Withdrawing another message can copy the attachment list while this
+    // request is running. Complete the shared card in every draft reference.
+    delete pending.progress;
+    if (image) {
+      delete pending.name;
+      Object.assign(pending, { type: "uploaded_image", id: uploaded.id });
+    } else {
+      Object.assign(pending, uploaded, { type: "file" });
+    }
+  } catch (error) {
+    pending.error = error.message;
+    pending.retry = () => uploadAttachment(file, pending, image);
+    throw error;
+  } finally {
+    render();
+  }
+}
 let addingComposerFiles = false;
 async function addFiles(files) {
   if (addingComposerFiles) throw new Error(tr("fileUploadInProgress"));
   const available = MAX_COMPOSER_ATTACHMENTS - state.composerAttachments.length;
   if (files.length > available) throw new Error(tr("attachmentLimit"));
-  const target = state.composerAttachments;
+  const batch = Array.from(files, (file) => {
+    if (!file.size || file.size > 32 * 1024 * 1024) throw new Error(tr("fileTooLarge"));
+    return { file, pending: { type: "uploading", name: file.name || tr("pastedImageName"), progress: 0 } };
+  });
+  state.composerAttachments.push(...batch.map(({ pending }) => pending));
   addingComposerFiles = true;
   try {
-    for (const file of files) {
-      if (["image/jpeg", "image/png", "image/webp", "image/gif"].includes(file.type)) {
-        target.push(await imageAttachment(file));
-      } else {
-        if (!file.size || file.size > 32 * 1024 * 1024) throw new Error(tr("fileTooLarge"));
-        const pending = { type: "uploading", name: file.name, progress: 0 };
-        target.push(pending);
-        if (state.composerAttachments === target) renderComposerAttachments();
-        try {
-          const uploaded = await uploadComposerFile(file, (progress) => {
-            pending.progress = progress;
-            if (state.composerAttachments === target) renderComposerAttachments();
-          });
-          target.splice(target.indexOf(pending), 1, { type: "file", ...uploaded });
-        } catch (error) {
-          target.splice(target.indexOf(pending), 1);
-          if (state.composerAttachments === target) renderComposerAttachments();
-          throw error;
-        }
+    let failure;
+    for (const { file, pending } of batch) {
+      try {
+        await uploadAttachment(file, pending, isComposerImage(file));
+      } catch (error) {
+        failure ??= error;
       }
-      if (state.composerAttachments === target) renderComposerAttachments();
     }
+    if (failure) throw failure;
   } finally {
     addingComposerFiles = false;
   }
@@ -3128,16 +3530,25 @@ async function addAudioFile(file) {
 }
 function resetVoiceRecorder() {
   clearTimeout(voiceLimitTimer);
+  clearTimeout(voiceSegmentTimer);
+  clearInterval(voiceLevelTimer);
+  voiceAudioContext?.close().catch(() => {});
+  voiceAudioContext = null;
+  voiceLevelTimer = null;
   voiceLimitTimer = null;
+  voiceSegmentTimer = null;
   voiceStream?.getTracks().forEach((track) => track.stop());
   voiceStream = null;
   voiceRecorder = null;
   voiceChunks = [];
+  voiceSession = null;
   $("voiceBtn").classList.remove("recording");
   syncVoiceCapability();
+  syncSubmitAction();
 }
 async function toggleVoiceRecording() {
   if (voiceRecorder?.state === "recording") {
+    if (voiceSession) voiceSession.stopping = true;
     voiceRecorder.stop();
     return;
   }
@@ -3163,6 +3574,21 @@ async function toggleVoiceRecording() {
     voiceRecorder = preferred
       ? new MediaRecorder(voiceStream, { mimeType: preferred })
       : new MediaRecorder(voiceStream);
+    const session = {
+      threadId: state.current.id,
+      textarea: $("messageText"),
+      before: $("messageText").value.slice(0, $("messageText").selectionStart),
+      after: $("messageText").value.slice($("messageText").selectionEnd),
+      rendered: $("messageText").value,
+      decodePending: Promise.resolve(),
+      requestLoop: Promise.resolve(),
+      requestRunning: false,
+      pendingAudio: new Map(),
+      utterances: [],
+      activeUtterance: null,
+      stopping: false,
+    };
+    voiceSession = session;
     voiceChunks = [];
     voiceRecorder.ondataavailable = (event) => event.data.size && voiceChunks.push(event.data);
     voiceRecorder.onerror = () => {
@@ -3170,23 +3596,169 @@ async function toggleVoiceRecording() {
       resetVoiceRecorder();
       notify(tr("microphoneUnavailable"), true);
     };
-    voiceRecorder.onstop = async () => {
+    voiceRecorder.onstop = () => {
       const mime = voiceRecorder?.mimeType || voiceChunks[0]?.type || "audio/webm";
       const blob = new Blob(voiceChunks, { type: mime });
-      try {
-        resetVoiceRecorder();
-        await transcribeAudio(await pcmAudio(blob));
-      } catch (error) {
-        resetVoiceRecorder();
-        notify(error.message, true);
+      const endUtterance = session.stopping || session.pauseFlush;
+      session.pauseFlush = false;
+      voiceChunks = [];
+      if (!session.stopping && voiceSession === session && voiceRecorder) {
+        voiceRecorder.start();
+        session.segmentStartedAt = performance.now();
+        session.hasSpeech = false;
+        voiceSegmentTimer = setTimeout(
+          () => voiceRecorder?.state === "recording" && voiceRecorder.stop(),
+          VOICE_SEGMENT_MS,
+        );
+      } else {
+        clearTimeout(voiceLimitTimer);
+        clearInterval(voiceLevelTimer);
+        voiceAudioContext?.close().catch(() => {});
+        voiceAudioContext = null;
+        voiceLevelTimer = null;
+        voiceLimitTimer = null;
+        voiceStream?.getTracks().forEach((track) => track.stop());
+        voiceStream = null;
+        voiceRecorder = null;
+        $("voiceBtn").classList.remove("recording");
+        voiceTranscribing = true;
+        syncVoiceCapability();
       }
+      if (blob.size >= 1000) {
+        session.decodePending = session.decodePending
+          .then(async () => {
+            const chunk = await pcmAudio(blob, false);
+            const pcm = Uint8Array.from(atob(chunk.data), (character) => character.charCodeAt(0));
+            let utterance = session.activeUtterance;
+            if (!utterance) {
+              utterance = { chunks: [], bytes: 0, revision: 0, applied: -1, text: "" };
+              session.utterances.push(utterance);
+              session.activeUtterance = utterance;
+            }
+            utterance.chunks.push(pcm);
+            utterance.bytes += pcm.length;
+            const revision = ++utterance.revision;
+            const combined = new Uint8Array(utterance.bytes + TRANSCRIPTION_SAMPLE_RATE);
+            let offset = 0;
+            for (const item of utterance.chunks) {
+              combined.set(item, offset);
+              offset += item.length;
+            }
+            if (endUtterance || utterance.bytes >= 45 * TRANSCRIPTION_SAMPLE_RATE * 2)
+              session.activeUtterance = null;
+            session.pendingAudio.set(utterance, { revision, combined });
+            if (session.requestRunning) return;
+            session.requestRunning = true;
+            session.requestLoop = (async () => {
+              while (session.pendingAudio.size) {
+                const [current, item] = session.pendingAudio.entries().next().value;
+                session.pendingAudio.delete(current);
+                let text;
+                try {
+                  const result = await command(
+                    {
+                      command: "audio_transcribe",
+                      thread_id: session.threadId,
+                      audio: {
+                        data: bytesBase64(item.combined),
+                        sample_rate: TRANSCRIPTION_SAMPLE_RATE,
+                        num_channels: 1,
+                        samples_per_channel: item.combined.length / 2,
+                      },
+                    },
+                    false,
+                  );
+                  text = result.text?.trim();
+                } catch (error) {
+                  if (!error.message?.includes("audio_transcription_empty"))
+                    notify(error.message, true);
+                  continue;
+                }
+                if (!text || item.revision < current.applied) continue;
+                current.applied = item.revision;
+                current.text = text;
+                const transcript = composeVoiceTranscript(
+                  session.utterances.map((entry) => ({ text: entry.text, punctuate: true })),
+                );
+                const prefix = session.before && !/\s$/.test(session.before) ? " " : "";
+                const previousRendered = session.rendered;
+                session.rendered = session.before + prefix + transcript + session.after;
+                if (
+                  state.current?.id === session.threadId &&
+                  session.textarea.value !== previousRendered
+                )
+                  continue;
+                saveDraft(session.threadId, session.rendered);
+                if (state.current?.id === session.threadId) {
+                  session.textarea.value = session.rendered;
+                  const caret = (session.before + prefix + transcript).length;
+                  session.textarea.setSelectionRange(caret, caret);
+                  resizeComposerTextarea();
+                  syncSubmitAction();
+                }
+              }
+              session.requestRunning = false;
+            })();
+          })
+          .catch((error) => notify(error.message, true));
+      }
+      if (session.stopping)
+        session.decodePending
+          .then(() => session.requestLoop)
+          .finally(() => {
+            voiceTranscribing = false;
+            if (voiceSession === session) voiceSession = null;
+            syncVoiceCapability();
+            syncSubmitAction();
+          });
     };
-    voiceRecorder.start(250);
+    voiceRecorder.start();
+    session.segmentStartedAt = performance.now();
+    session.hasSpeech = false;
+    voiceSegmentTimer = setTimeout(
+      () => voiceRecorder?.state === "recording" && voiceRecorder.stop(),
+      VOICE_SEGMENT_MS,
+    );
+    try {
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      voiceAudioContext = new AudioContextClass();
+      const source = voiceAudioContext.createMediaStreamSource(voiceStream);
+      const analyser = voiceAudioContext.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      const levels = new Uint8Array(analyser.fftSize);
+      voiceLevelTimer = setInterval(() => {
+        if (voiceRecorder?.state !== "recording") return;
+        analyser.getByteTimeDomainData(levels);
+        let energy = 0;
+        for (const level of levels) energy += (level - 128) ** 2;
+        const now = performance.now();
+        if (Math.sqrt(energy / levels.length) > 2.5) {
+          session.hasSpeech = true;
+          session.lastSpeechAt = now;
+        } else if (
+          session.hasSpeech &&
+          now - session.lastSpeechAt > 750 &&
+          now - session.segmentStartedAt > 1200
+        ) {
+          clearTimeout(voiceSegmentTimer);
+          session.pauseFlush = true;
+          voiceRecorder.stop();
+        }
+      }, 150);
+    } catch {
+      voiceAudioContext?.close().catch(() => {});
+      voiceAudioContext = null;
+    }
     $("voiceBtn").classList.add("recording");
+    syncSubmitAction();
     $("voiceBtn").title = tr("stopRecording");
     $("voiceBtn").setAttribute("aria-label", $("voiceBtn").title);
     voiceLimitTimer = setTimeout(() => {
-      if (voiceRecorder?.state === "recording") voiceRecorder.stop();
+      if (voiceRecorder?.state === "recording") {
+        if (voiceSession) voiceSession.stopping = true;
+        voiceRecorder.stop();
+      }
     }, 120000);
     notify(tr("voiceRecording"));
   } catch (error) {
@@ -3255,7 +3827,13 @@ const imageViewer = {
   stage: null,
   image: null,
   scaleLabel: null,
+  previous: null,
+  next: null,
+  position: null,
+  items: [],
+  index: 0,
   scale: 1,
+  scrollableTall: false,
   x: 0,
   y: 0,
   pointers: new Map(),
@@ -3272,13 +3850,46 @@ function clampImageScale(scale) {
 }
 
 function renderImageTransform() {
-  imageViewer.image.style.transform = `translate3d(${imageViewer.x}px, ${imageViewer.y}px, 0) scale(${imageViewer.scale})`;
+  const target = imageViewer.animatedCanvas || imageViewer.image;
+  if (imageViewer.scrollableTall) {
+    target.style.transform = "";
+    target.style.width = `${imageViewer.stage.clientWidth * imageViewer.scale}px`;
+  } else {
+    target.style.width = "";
+    target.style.transform = `translate3d(${imageViewer.x}px, ${imageViewer.y}px, 0) scale(${imageViewer.scale})`;
+  }
   imageViewer.scaleLabel.textContent = `${Math.round(imageViewer.scale * 100)}%`;
+}
+
+function updateImageViewerLayout() {
+  const { image, stage } = imageViewer;
+  imageViewer.scrollableTall = imageNeedsVerticalScroll(
+    imageViewer.animatedCanvas?.width ?? image.naturalWidth,
+    imageViewer.animatedCanvas?.height ?? image.naturalHeight,
+    stage.clientWidth,
+    stage.clientHeight,
+  );
+  stage.classList.toggle("scrollable-tall", imageViewer.scrollableTall);
+  renderImageTransform();
 }
 
 function setImageScale(scale, origin = null) {
   const previous = imageViewer.scale,
     next = clampImageScale(scale);
+  if (imageViewer.scrollableTall) {
+    const stage = imageViewer.stage,
+      rect = stage.getBoundingClientRect(),
+      focusX = origin ? origin.x - rect.left : rect.width / 2,
+      focusY = origin ? origin.y - rect.top : rect.height / 2,
+      scrollLeft = stage.scrollLeft,
+      scrollTop = stage.scrollTop;
+    imageViewer.scale = next;
+    renderImageTransform();
+    const ratio = next / previous;
+    stage.scrollLeft = scrollAfterScale(scrollLeft, focusX, ratio);
+    stage.scrollTop = scrollAfterScale(scrollTop, focusY, ratio);
+    return;
+  }
   if (origin && previous !== next) {
     const rect = imageViewer.stage.getBoundingClientRect(),
       offsetX = origin.x - rect.left - rect.width / 2,
@@ -3296,6 +3907,35 @@ function resetImageZoom() {
   imageViewer.scale = 1;
   imageViewer.x = imageViewer.y = 0;
   renderImageTransform();
+  imageViewer.stage.scrollTo(0, 0);
+}
+
+function showImageViewerItem(index) {
+  if (index < 0 || index >= imageViewer.items.length) return;
+  imageViewer.index = index;
+  const item = imageViewer.items[index];
+  imageViewer.scrollableTall = false;
+  imageViewer.stage.classList.remove("scrollable-tall");
+  if (!imageViewer.animatedCanvas) imageViewer.image.src = item.source || "";
+  if (!item.source && item.load) {
+    item
+      .load()
+      .then((source) => {
+        if (imageViewer.items[index] !== item || imageViewer.index !== index || !source) return;
+        item.source = source;
+        imageViewer.image.src = source;
+      })
+      .catch(() => {});
+  }
+  imageViewer.image.alt = item.alt || "";
+  imageViewer.previous.hidden =
+    imageViewer.next.hidden =
+    imageViewer.position.hidden =
+      imageViewer.items.length < 2;
+  imageViewer.previous.disabled = index === 0;
+  imageViewer.next.disabled = index === imageViewer.items.length - 1;
+  imageViewer.position.textContent = `${index + 1} / ${imageViewer.items.length}`;
+  resetImageZoom();
 }
 
 function preventPageGestureWhileViewingImage(event) {
@@ -3334,11 +3974,22 @@ function closeImageViewer() {
     }
   }
   resetImageZoom();
+  const canvas = imageViewer.animatedCanvas;
+  if (canvas) {
+    canvas.replaceWith(imageViewer.image);
+    canvas.className = "file-preview-image";
+    canvas.style.removeProperty("width");
+    canvas.style.removeProperty("transform");
+    imageViewer.canvasPlaceholder.replaceWith(canvas);
+    imageViewer.canvasPlaceholder = null;
+    imageViewer.animatedCanvas = null;
+  }
   imageViewer.root.hidden = true;
   imageViewer.pointers.clear();
   imageViewer.gesture = null;
   imageViewer.lastTap = null;
   imageViewer.suppressDoubleClickUntil = 0;
+  imageViewer.items = [];
   document.body.classList.remove("image-viewer-open");
   restorePageZoomAfterImageViewer();
   imageViewer.returnFocus?.focus();
@@ -3354,6 +4005,9 @@ function ensureImageViewer() {
     zoomOut = document.createElement("button"),
     scaleLabel = document.createElement("button"),
     zoomIn = document.createElement("button"),
+    previous = document.createElement("button"),
+    next = document.createElement("button"),
+    position = document.createElement("span"),
     close = document.createElement("button");
   root.className = "image-viewer";
   root.hidden = true;
@@ -3363,6 +4017,7 @@ function ensureImageViewer() {
   toolbar.className = "image-viewer-toolbar";
   stage.className = "image-viewer-stage";
   image.className = "image-viewer-image";
+  image.onload = updateImageViewerLayout;
   image.alt = "";
   image.draggable = false;
   for (const [button, text, title] of [
@@ -3378,13 +4033,28 @@ function ensureImageViewer() {
   }
   scaleLabel.className = "image-viewer-scale";
   close.className = "image-viewer-close";
+  previous.className = "image-viewer-nav image-viewer-previous";
+  next.className = "image-viewer-nav image-viewer-next";
+  position.className = "image-viewer-position";
+  for (const [button, symbol, label] of [
+    [previous, "‹", tr("previousImage")],
+    [next, "›", tr("nextImage")],
+  ]) {
+    button.type = "button";
+    button.textContent = symbol;
+    button.title = label;
+    button.setAttribute("aria-label", label);
+  }
+  position.setAttribute("aria-live", "polite");
+  previous.onclick = () => showImageViewerItem(imageViewer.index - 1);
+  next.onclick = () => showImageViewerItem(imageViewer.index + 1);
   zoomOut.onclick = () => setImageScale(imageViewer.scale / 1.25);
   scaleLabel.onclick = resetImageZoom;
   zoomIn.onclick = () => setImageScale(imageViewer.scale * 1.25);
   close.onclick = closeImageViewer;
-  toolbar.append(zoomOut, scaleLabel, zoomIn, close);
+  toolbar.append(zoomOut, scaleLabel, zoomIn, position, close);
   stage.appendChild(image);
-  root.append(toolbar, stage);
+  root.append(toolbar, stage, previous, next);
   root.onclick = (event) => {
     if (event.target === root) closeImageViewer();
   };
@@ -3413,6 +4083,7 @@ function ensureImageViewer() {
     setImageScale(imageViewer.scale > 1 ? 1 : 2, { x: event.clientX, y: event.clientY });
   };
   stage.onwheel = (event) => {
+    if (imageViewer.scrollableTall && !event.ctrlKey) return;
     event.preventDefault();
     setImageScale(imageViewer.scale * (event.deltaY < 0 ? 1.15 : 1 / 1.15), {
       x: event.clientX,
@@ -3420,8 +4091,10 @@ function ensureImageViewer() {
     });
   };
   stage.onpointerdown = (event) => {
-    event.preventDefault();
-    stage.setPointerCapture(event.pointerId);
+    if (!imageViewer.scrollableTall) {
+      event.preventDefault();
+      stage.setPointerCapture(event.pointerId);
+    }
     imageViewer.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     const points = [...imageViewer.pointers.values()];
     if (points.length === 1) {
@@ -3452,7 +4125,12 @@ function ensureImageViewer() {
     imageViewer.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     const points = [...imageViewer.pointers.values()],
       gesture = imageViewer.gesture;
-    if (points.length === 1 && gesture?.kind === "pan" && imageViewer.scale > 1) {
+    if (
+      points.length === 1 &&
+      gesture?.kind === "pan" &&
+      imageViewer.scale > 1 &&
+      !imageViewer.scrollableTall
+    ) {
       imageViewer.x = gesture.imageX + points[0].x - gesture.x;
       imageViewer.y = gesture.imageY + points[0].y - gesture.y;
       renderImageTransform();
@@ -3460,8 +4138,12 @@ function ensureImageViewer() {
       const distance = Math.hypot(points[1].x - points[0].x, points[1].y - points[0].y),
         centerX = (points[0].x + points[1].x) / 2,
         centerY = (points[0].y + points[1].y) / 2,
-        scale = clampImageScale(gesture.scale * (distance / gesture.distance)),
-        ratio = scale / gesture.scale,
+        scale = clampImageScale(gesture.scale * (distance / gesture.distance));
+      if (imageViewer.scrollableTall) {
+        setImageScale(scale, { x: centerX, y: centerY });
+        return;
+      }
+      const ratio = scale / gesture.scale,
         rect = stage.getBoundingClientRect(),
         originX = gesture.centerX - rect.left - rect.width / 2,
         originY = gesture.centerY - rect.top - rect.height / 2,
@@ -3477,6 +4159,14 @@ function ensureImageViewer() {
     const gesture = imageViewer.gesture,
       point = imageViewer.pointers.get(event.pointerId),
       now = performance.now(),
+      swipe =
+        event.type === "pointerup" &&
+        gesture?.kind === "pan" &&
+        gesture.pointerType !== "mouse" &&
+        imageViewer.scale === 1 &&
+        point &&
+        Math.abs(point.x - gesture.x) > 55 &&
+        Math.abs(point.x - gesture.x) > Math.abs(point.y - gesture.y) * 1.3,
       isTouchTap =
         event.type === "pointerup" &&
         imageViewer.pointers.size === 1 &&
@@ -3486,7 +4176,10 @@ function ensureImageViewer() {
         now - gesture.startedAt < 350 &&
         point &&
         Math.hypot(point.x - gesture.x, point.y - gesture.y) < 12;
-    if (isTouchTap) {
+    if (swipe) {
+      imageViewer.lastTap = null;
+      showImageViewerItem(imageViewer.index + (point.x < gesture.x ? 1 : -1));
+    } else if (isTouchTap) {
       const previous = imageViewer.lastTap;
       if (
         previous &&
@@ -3509,32 +4202,50 @@ function ensureImageViewer() {
   stage.onpointercancel = endPointer;
   stage.onlostpointercapture = endPointer;
   document.body.appendChild(root);
-  Object.assign(imageViewer, { root, stage, image, scaleLabel });
+  Object.assign(imageViewer, { root, stage, image, scaleLabel, previous, next, position });
 }
 
 function openImageViewer(source, alt = "", trigger = null) {
   ensureImageViewer();
   lockPageZoomForImageViewer();
-  imageViewer.image.src = source;
-  imageViewer.image.alt = alt;
+  const { items, index } = imageViewerItemsForTrigger(trigger, source, alt);
+  if (trigger instanceof HTMLCanvasElement) {
+    const placeholder = document.createComment("gif preview");
+    trigger.replaceWith(placeholder);
+    trigger.className = "image-viewer-image";
+    imageViewer.image.replaceWith(trigger);
+    imageViewer.animatedCanvas = trigger;
+    imageViewer.canvasPlaceholder = placeholder;
+  }
+  imageViewer.items = items;
   imageViewer.returnFocus = trigger;
-  resetImageZoom();
+  showImageViewerItem(index);
   imageViewer.root.hidden = false;
   document.body.classList.add("image-viewer-open");
+  if (imageViewer.animatedCanvas || (imageViewer.image.complete && imageViewer.image.naturalWidth)) updateImageViewerLayout();
   imageViewer.root.querySelector(".image-viewer-close").focus();
 }
 
 function makeInspectableImage(img) {
   img.classList.add("inspectable-image");
+  const fitTallImage = () => {
+    img.classList.toggle(
+      "tall-conversation-image",
+      img.naturalWidth > 0 && img.naturalHeight / img.naturalWidth > 1.25,
+    );
+  };
+  img.addEventListener("load", fitTallImage, { once: true });
+  if (img.complete) fitTallImage();
   img.tabIndex = 0;
   img.setAttribute("role", "button");
   img.title = tr("openImage");
   img.setAttribute("aria-label", `${img.alt || tr("attachment")}. ${tr("openImage")}`);
-  img.onclick = () => openImageViewer(img.currentSrc || img.src, img.alt, img);
+  img.onclick = () =>
+    openImageViewer(img.dataset.fullSrc || img.currentSrc || img.src, img.alt, img);
   img.onkeydown = (event) => {
     if (!["Enter", " "].includes(event.key)) return;
     event.preventDefault();
-    openImageViewer(img.currentSrc || img.src, img.alt, img);
+    openImageViewer(img.dataset.fullSrc || img.currentSrc || img.src, img.alt, img);
   };
   return img;
 }
@@ -3559,8 +4270,10 @@ async function getFilePreview() {
         modeButton: $("filePreviewMode"),
         translate: tr,
         onError: (error) => notify(error.message || String(error), true),
-        renderMarkdown: (source) => markdownNode(source, markdownOptions(state.current?.id)),
+        renderMarkdown: (source, path, tableParser) =>
+          markdownNode(source, { ...markdownOptions(state.current?.id, path), tableParser }),
         inspectImage: openImageViewer,
+        closeGifInspection: () => { if (imageViewer.animatedCanvas) closeImageViewer(); },
       }),
     )
     .catch((error) => {
@@ -3570,6 +4283,71 @@ async function getFilePreview() {
   filePreview = await filePreviewRequest;
   return filePreview;
 }
+
+let activePreview = null;
+
+function closeFilePreview() {
+  if (!activePreview) return;
+  activePreview.abort();
+  activePreview = null;
+  filePreview?.close();
+  $("filePreviewDialog").hidden = true;
+  $("filePreviewStatus").hidden = true;
+  $("filePreviewRetry").onclick = null;
+  document.body.classList.remove("file-preview-open");
+}
+
+async function openSessionFile(threadId, path, { name, reference, position, inline } = {}) {
+  if (!threadId || state.current?.id !== threadId) return;
+  closeFilePreview();
+  const request = new AbortController();
+  activePreview = request;
+  const status = $("filePreviewStatus");
+  $("filePreviewBody").replaceChildren();
+  $("filePreviewBody").hidden = true;
+  for (const id of ["filePreviewTransfer", "filePreviewDownload", "filePreviewShare", "filePreviewMode", "filePreviewRetry"])
+    $(id).hidden = true;
+  $("filePreviewTitle").textContent = name || path.split("/").at(-1);
+  $("filePreviewMeta").textContent = "";
+  $("filePreviewStatusText").textContent = tr("loading");
+  status.dataset.loading = "true";
+  status.hidden = false;
+  $("filePreviewDialog").hidden = false;
+  document.body.classList.add("file-preview-open");
+  $("filePreviewClose").focus({ preventScroll: true });
+  try {
+    const [preview, controller] = await Promise.all([
+      inline || requestFilePreview(threadId, path, reference, request.signal),
+      getFilePreview(),
+    ]);
+    if (activePreview !== request) return;
+    if (state.current?.id !== threadId) return closeFilePreview();
+    const resolved = preview.path || path;
+    status.hidden = true;
+    $("filePreviewBody").hidden = false;
+    controller.open(preview, position, {
+      path: resolved,
+      key: resolved && `${threadId}:${resolved}`,
+      refresh: () => requestFilePreview(threadId, resolved, reference?.session_agents || reference?.instruction_action ? null : reference),
+    });
+  } catch (error) {
+    if (activePreview !== request) return;
+    if (state.current?.id !== threadId) return closeFilePreview();
+    delete status.dataset.loading;
+    status.hidden = false;
+    $("filePreviewBody").hidden = true;
+    $("filePreviewStatusText").textContent =
+      error.message === "No AGENTS.md in the session workdir" ? tr("noSessionAgents") : error.message;
+    const retry = $("filePreviewRetry");
+    retry.hidden = false;
+    retry.onclick = () => openSessionFile(threadId, path, { name, reference, position, inline });
+  }
+}
+
+$("filePreviewClose").onclick = closeFilePreview;
+$("filePreviewDialog").onclick = (event) => {
+  if (event.target === event.currentTarget) closeFilePreview();
+};
 
 function appendContextValue(details, value, label) {
   const values = Array.isArray(value) ? value : [value];
@@ -3659,22 +4437,17 @@ function contentNode(item, threadId = state.current?.id) {
     icon.setAttribute("aria-hidden", "true");
     icon.textContent = "▤";
     button.append(icon, tr("pastedTextName"));
-    button.onclick = () =>
-      run(async () => {
-        const preview =
-          typeof item.text === "string"
-            ? {
-                kind: "text",
-                name: tr("pastedTextName"),
-                mime_type: "text/plain; charset=utf-8",
-                size: new Blob([item.text]).size,
-                content: item.text,
-              }
-            : await requestFilePreview(threadId, item.path, {
-                message_index: item.message_index,
-              });
-        (await getFilePreview()).open(preview);
-      });
+    button.onclick = () => openSessionFile(threadId, item.path, {
+      name: tr("pastedTextName"),
+      reference: { message_index: item.message_index },
+      inline: typeof item.text === "string" ? {
+        kind: "text",
+        name: tr("pastedTextName"),
+        mime_type: "text/plain; charset=utf-8",
+        size: new Blob([item.text]).size,
+        content: item.text,
+      } : null,
+    });
     return button;
   }
   if (item.kind === "uploaded_file") {
@@ -3685,13 +4458,10 @@ function contentNode(item, threadId = state.current?.id) {
     icon.setAttribute("aria-hidden", "true");
     icon.textContent = "▤";
     button.append(icon, item.name || tr("attachment"));
-    button.onclick = () =>
-      run(async () => {
-        const preview = await requestFilePreview(threadId, item.path, {
-          message_index: item.message_index,
-        });
-        (await getFilePreview()).open(preview);
-      });
+    button.onclick = () => openSessionFile(threadId, item.path, {
+      name: item.name || tr("attachment"),
+      reference: { message_index: item.message_index },
+    });
     return button;
   }
   if (item.kind === "context_compaction") {
@@ -3801,14 +4571,14 @@ function markdownImagePreviewNode(threadId, path, label) {
   return frame;
 }
 
-function markdownOptions(threadId) {
+function markdownOptions(threadId, filePath = null) {
+  const cwd = state.current?.id === threadId ? state.current.cwd : null;
+  const baseDirectory = filePath?.includes("/")
+    ? filePath.slice(0, filePath.lastIndexOf("/"))
+    : cwd;
   return {
-    requestLocalFilePreview: async (path, position) => {
-      if (!threadId) throw new Error(tr("chooseSessionError"));
-      const preview = await requestFilePreview(threadId, path);
-      const controller = await getFilePreview();
-      controller.open(preview, position);
-    },
+    baseDirectory,
+    requestLocalFilePreview: (path, position) => openSessionFile(threadId, path, { position }),
     localImagePreviewNode: (path, label) => markdownImagePreviewNode(threadId, path, label),
     onError: (error) => notify(error.message, true),
   };
@@ -3903,6 +4673,42 @@ function appendToolResultImage(parent, url, name = tr("toolResultImage")) {
 }
 const toolImagePreviewCache = new Map();
 const toolImageGalleryState = new Map();
+const queuedToolImagePreviews = [];
+let activeToolImagePreviews = 0;
+function drainToolImagePreviewQueue() {
+  while (activeToolImagePreviews < 2 && queuedToolImagePreviews.length) {
+    const next = queuedToolImagePreviews.shift();
+    activeToolImagePreviews++;
+    Promise.resolve()
+      .then(next.start)
+      .then(next.resolve, next.reject)
+      .finally(() => {
+        activeToolImagePreviews--;
+        drainToolImagePreviewQueue();
+      });
+  }
+}
+function queueToolImagePreview(start) {
+  return new Promise((resolve, reject) => {
+    queuedToolImagePreviews.push({ start, resolve, reject });
+    drainToolImagePreviewQueue();
+  });
+}
+function loadImageNearViewport(element, load) {
+  if (!globalThis.IntersectionObserver) {
+    requestAnimationFrame(load);
+    return;
+  }
+  const observer = new IntersectionObserver(
+    (entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      observer.disconnect();
+      load();
+    },
+    { rootMargin: "160px" },
+  );
+  observer.observe(element);
+}
 function toolImagePreviews(tool, threadId) {
   const fileImage = tool.name === "view_image" && typeof tool.image_path === "string";
   if (!threadId || (!fileImage && !tool.has_image)) return Promise.resolve([]);
@@ -3912,27 +4718,37 @@ function toolImagePreviews(tool, threadId) {
     : `${threadId}:tool:${tool.message_index}:${tool.tool_index}:${tool.status}:${tool.bytes}`;
   let previewRequest = toolImagePreviewCache.get(cacheKey);
   if (!previewRequest) {
-    previewRequest = (
+    const embeddedImages = () =>
+      command(
+        {
+          command: "tool_content",
+          thread_id: threadId,
+          message_index: tool.message_index,
+          tool_index: tool.tool_index,
+        },
+        false,
+      ).then((detail) =>
+        toolOutputImageUrls(detail.tool?.output).map((url) => ({ url, name: null })),
+      );
+    previewRequest = queueToolImagePreview(() =>
       fileImage
         ? requestFilePreview(threadId, tool.image_path, {
             message_index: tool.message_index,
             tool_index: tool.tool_index,
-          }).then((preview) =>
-            preview.kind === "image" && preview.preview_url
-              ? [{ url: preview.preview_url, name: preview.name }]
-              : [],
-          )
-        : command(
-            {
-              command: "tool_content",
-              thread_id: threadId,
-              message_index: tool.message_index,
-              tool_index: tool.tool_index,
-            },
-            false,
-          ).then((detail) =>
-            toolOutputImageUrls(detail.tool?.output).map((url) => ({ url, name: null })),
-          )
+          })
+            .then((preview) =>
+              preview.kind === "image" && preview.preview_url
+                ? [
+                    {
+                      url: preview.preview_url,
+                      thumbnailUrl: preview.thumbnail_url || preview.preview_url,
+                      name: preview.name,
+                    },
+                  ]
+                : embeddedImages(),
+            )
+            .catch(embeddedImages)
+        : embeddedImages(),
     ).catch((error) => {
       toolImagePreviewCache.delete(cacheKey);
       throw error;
@@ -3953,83 +4769,203 @@ function toolCallImagesNode(tool, threadId) {
   status.className = "tool-image-preview-status";
   status.textContent = tr("loading");
   container.appendChild(status);
-  toolImagePreviews(tool, threadId)
-    .then((images) => {
-      if (!container.isConnected) return;
-      if (!images.length) throw new Error(tr("waitingScreenshot"));
-      container.replaceChildren();
-      for (const image of images)
-        appendToolResultImage(container, image.url, image.name || tr("toolResultImage"));
-    })
-    .catch((error) => {
-      if (!container.isConnected) return;
-      status.textContent = error.message;
-      status.classList.toggle("error", tool.status !== "running");
-    });
+  loadImageNearViewport(container, () =>
+    toolImagePreviews(tool, threadId)
+      .then((images) => {
+        if (!container.isConnected) return;
+        if (!images.length) throw new Error(tr("waitingScreenshot"));
+        container.replaceChildren();
+        for (const image of images)
+          appendToolResultImage(container, image.url, image.name || tr("toolResultImage"));
+      })
+      .catch((error) => {
+        if (!container.isConnected) return;
+        status.textContent = error.message;
+        status.classList.toggle("error", tool.status !== "running");
+      }),
+  );
   return container;
 }
-function toolImageGalleryNode(tools, threadId, galleryKey) {
+function toolImageGalleryNode(tools, threadId, galleryKey, existing = null) {
+  if (existing?.dataset.galleryKey === galleryKey && existing.updateTools) {
+    existing.updateTools(tools);
+    return existing;
+  }
   const gallery = document.createElement("div"),
     frame = document.createElement("figure"),
     status = document.createElement("span"),
     thumbnails = document.createElement("div");
   gallery.className = "tool-image-preview-list";
+  gallery.dataset.galleryKey = galleryKey;
   frame.className = "tool-image-preview";
+  frame.hidden = true;
   status.className = "tool-image-preview-status";
   status.textContent = tr("loading");
   frame.appendChild(status);
   thumbnails.className = "tool-image-thumbnails";
-  thumbnails.hidden = true;
+  thumbnails.hidden = false;
   gallery.append(frame, thumbnails);
-  Promise.allSettled(tools.map((tool) => toolImagePreviews(tool, threadId)))
-    .then((results) => {
-      if (!gallery.isConnected) return;
-      const images = results.flatMap((result) =>
-        result.status === "fulfilled" ? result.value : [],
-      );
-      if (!images.length)
-        throw (
-          results.find((result) => result.status === "rejected")?.reason ||
-          new Error(tr("waitingScreenshot"))
-        );
-      const select = (index, remember = false) => {
-        frame.replaceChildren();
-        const image = images[index];
-        appendToolResultImage(frame, image.url, image.name || tr("toolResultImage"));
-        [...thumbnails.children].forEach((button, position) => {
-          button.setAttribute("aria-pressed", String(position === index));
-        });
-        if (remember) {
-          const saved = toolImageGalleryState.get(galleryKey) || {};
-          toolImageGalleryState.set(galleryKey, { ...saved, selected: index });
-        }
-      };
-      images.forEach((image, index) => {
-        const button = document.createElement("button"),
-          thumbnail = document.createElement("img");
-        button.type = "button";
-        button.setAttribute("aria-label", tr("toolImageNumber", { index: index + 1 }));
-        button.onclick = () => select(index, true);
-        thumbnail.src = image.url;
-        thumbnail.alt = "";
-        thumbnail.loading = "lazy";
-        button.appendChild(thumbnail);
-        thumbnails.appendChild(button);
+  const saved = toolImageGalleryState.get(galleryKey) || {};
+  let currentTools = tools,
+    selectedKey = saved.selectedKey || null,
+    thumbnailObserver = null,
+    thumbnailsReady = false;
+  const imageOffsets = new Map();
+  if (selectedKey && Number.isInteger(saved.offset)) imageOffsets.set(selectedKey, saved.offset);
+  const showThumbnail = (button, images) => {
+    if (
+      !gallery.isConnected ||
+      !thumbnails.contains(button) ||
+      !images.length ||
+      button.querySelector("img")
+    )
+      return;
+    const thumbnail = document.createElement("img");
+    thumbnail.src = images[0].thumbnailUrl || images[0].url;
+    thumbnail.onerror = () => {
+      thumbnail.onerror = null;
+      thumbnail.src = images[0].url;
+    };
+    thumbnail.alt = "";
+    thumbnail.loading = "lazy";
+    button.replaceChildren(thumbnail);
+    button.dataset.fullSource = images[0].url;
+  };
+  const loadThumbnail = (index) => {
+    const button = thumbnails.children[index],
+      tool = currentTools[index];
+    if (!button || button.dataset.thumbnailLoading) return;
+    button.dataset.thumbnailLoading = "true";
+    toolImagePreviews(tool, threadId)
+      .then((images) => {
+        if (!images.length) delete button.dataset.thumbnailLoading;
+        showThumbnail(button, images);
+      })
+      .catch(() => {
+        delete button.dataset.thumbnailLoading;
       });
-      const saved = toolImageGalleryState.get(galleryKey) || {};
-      select(Math.min(saved.selected ?? images.length - 1, images.length - 1));
-      thumbnails.hidden = images.length <= 1;
-      if (toolImageGalleryState.size > 100)
-        toolImageGalleryState.delete(toolImageGalleryState.keys().next().value);
-    })
-    .catch((error) => {
-      if (!gallery.isConnected) return;
-      status.textContent = error.message;
-      status.classList.add("error");
+  };
+  const select = (index, cycle = false, full = true) => {
+    const tool = currentTools[index];
+    if (!tool) return;
+    const key = toolImageGalleryItemKey(tool);
+    selectedKey = key;
+    status.textContent = tr("loading");
+    status.classList.remove("error");
+    frame.hidden = false;
+    frame.replaceChildren(status);
+    [...thumbnails.children].forEach((button, position) =>
+      button.setAttribute("aria-pressed", String(position === index)),
+    );
+    toolImageGalleryState.set(galleryKey, {
+      open: true,
+      selectedKey: key,
+      offset: imageOffsets.get(key) ?? 0,
     });
+    if (toolImageGalleryState.size > 100)
+      toolImageGalleryState.delete(toolImageGalleryState.keys().next().value);
+    toolImagePreviews(tool, threadId)
+      .then((images) => {
+        if (!gallery.isConnected || selectedKey !== key) return;
+        if (!images.length) throw new Error(tr("waitingScreenshot"));
+        const offset = cycle
+          ? ((imageOffsets.get(key) ?? -1) + 1) % images.length
+          : Math.min(imageOffsets.get(key) ?? 0, images.length - 1);
+        imageOffsets.set(key, offset);
+        toolImageGalleryState.set(galleryKey, { open: true, selectedKey: key, offset });
+        frame.replaceChildren();
+        appendToolResultImage(
+          frame,
+          full ? images[offset].url : images[offset].thumbnailUrl || images[offset].url,
+          images[offset].name || tr("toolResultImage"),
+        );
+        const previewImage = frame.querySelector("img");
+        previewImage.dataset.fullSrc = images[offset].url;
+        if (!full && images[offset].thumbnailUrl) {
+          previewImage.onerror = () => {
+            previewImage.onerror = null;
+            previewImage.src = images[offset].url;
+          };
+        }
+        const button = thumbnails.children[index];
+        if (button?.dataset.toolKey === key) {
+          showThumbnail(button, images);
+          button.dataset.fullSource = images[offset].url;
+          if (images.length > 1) button.title = `${offset + 1}/${images.length}`;
+        }
+      })
+      .catch((error) => {
+        if (!gallery.isConnected || selectedKey !== key) return;
+        status.textContent = error.message;
+        status.classList.add("error");
+      });
+  };
+  gallery.updateTools = (nextTools) => {
+    const prior = new Map(
+      [...thumbnails.children].map((button) => [button.dataset.toolKey, button]),
+    );
+    currentTools = nextTools;
+    const added = [];
+    const buttons = nextTools.map((tool, index) => {
+      const key = toolImageGalleryItemKey(tool),
+        button = prior.get(key) || document.createElement("button");
+      button.type = "button";
+      button.dataset.toolKey = key;
+      button.dataset.toolIndex = String(index);
+      if (!button.querySelector("img")) button.textContent = String(index + 1);
+      button.setAttribute("aria-label", tr("toolImageNumber", { index: index + 1 }));
+      button.setAttribute("aria-pressed", String(key === selectedKey && !frame.hidden));
+      button.loadFullImage = () =>
+        toolImagePreviews(currentTools[index], threadId).then((images) => images[0]?.url || null);
+      button.onclick = () => select(index, true);
+      if (!prior.has(key)) added.push({ button, index });
+      return button;
+    });
+    reconcileChildren(thumbnails, buttons);
+    if (thumbnailsReady)
+      for (const { button, index } of added) {
+        if (index < 4 || !thumbnailObserver) loadThumbnail(index);
+        else thumbnailObserver.observe(button);
+      }
+    if (selectedKey && !nextTools.some((tool) => toolImageGalleryItemKey(tool) === selectedKey)) {
+      selectedKey = null;
+      frame.hidden = true;
+      toolImageGalleryState.delete(galleryKey);
+    }
+  };
+  gallery.updateTools(tools);
+  loadImageNearViewport(gallery, () => {
+    if (!gallery.isConnected) return;
+    thumbnailsReady = true;
+    for (let index = 0; index < Math.min(currentTools.length, 4); index++) loadThumbnail(index);
+    if (!globalThis.IntersectionObserver) {
+      return;
+    }
+    thumbnailObserver = new IntersectionObserver(
+      (entries) => {
+        if (!gallery.isConnected) return thumbnailObserver.disconnect();
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          thumbnailObserver.unobserve(entry.target);
+          loadThumbnail(Number(entry.target.dataset.toolIndex));
+        }
+      },
+      { root: thumbnails, rootMargin: "0px 120px" },
+    );
+    [...thumbnails.children].forEach((button, index) => {
+      button.dataset.toolIndex = String(index);
+      thumbnailObserver.observe(button);
+    });
+  });
+  if (saved.open && selectedKey) {
+    requestAnimationFrame(() => {
+      const index = currentTools.findIndex((tool) => toolImageGalleryItemKey(tool) === selectedKey);
+      if (gallery.isConnected && index >= 0) select(index);
+    });
+  }
   return gallery;
 }
-function appendPatchDiff(parent, patch, label = "Diff") {
+function appendPatchDiff(parent, patch, label = "Diff", kind = "update") {
   const card = document.createElement("div"),
     head = document.createElement("div"),
     title = document.createElement("span"),
@@ -4050,15 +4986,13 @@ function appendPatchDiff(parent, patch, label = "Diff") {
     });
   head.append(title, copy);
   content.className = "diff-content";
-  for (const line of patch.split("\n")) {
-    if (["*** Begin Patch", "*** End Patch"].includes(line)) continue;
+  const lines = patch.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  for (const line of lines) {
+    const lineKind = diffLineKind(line, kind);
+    if (lineKind === "skip") continue;
     const row = document.createElement("span");
-    row.className = "diff-line";
-    if (/^(?:\*\*\* (?:Add|Update|Delete) File: |--- |\+\+\+ )/.test(line))
-      row.classList.add("file");
-    else if (line.startsWith("@@")) row.classList.add("hunk");
-    else if (line.startsWith("+")) row.classList.add("add");
-    else if (line.startsWith("-")) row.classList.add("delete");
+    row.className = `diff-line${lineKind === "context" ? "" : ` ${lineKind}`}`;
     row.textContent = line || " ";
     content.appendChild(row);
   }
@@ -4230,7 +5164,37 @@ function updateRunningToolDurations() {
   }
 }
 
+let toolAgeTimer = null;
+
+function appendToolAge(parent, completed) {
+  const age = formatToolAge(completed, Date.now(), getLanguage());
+  if (!age) return;
+  const time = document.createElement("time");
+  time.className = "tool-age";
+  time.dataset.completed = String(completed);
+  time.dateTime = new Date(completed).toISOString();
+  time.title = new Date(completed).toLocaleString();
+  time.textContent = age;
+  parent.append(time);
+}
+
+function updateToolAges() {
+  const now = Date.now();
+  for (const time of $("messages").querySelectorAll(".tool-age")) {
+    const age = formatToolAge(Number(time.dataset.completed), now, getLanguage());
+    if (time.textContent !== age) time.textContent = age;
+  }
+}
+
 function syncRunningToolDurationTimer() {
+  const ages = !document.hidden && $("messages").querySelector(".tool-age");
+  if (ages && toolAgeTimer === null) {
+    updateToolAges();
+    toolAgeTimer = setInterval(updateToolAges, 60_000);
+  } else if (!ages && toolAgeTimer !== null) {
+    clearInterval(toolAgeTimer);
+    toolAgeTimer = null;
+  }
   const running = !document.hidden && $("messages").querySelector(".tool-group-duration");
   if (running && runningToolDurationTimer === null) {
     updateRunningToolDurations();
@@ -4302,6 +5266,7 @@ function toolGroupNode(
       state.liveAppServerTool?.id === activeToolCallId ? state.liveAppServerTool.startedAtMs : null;
     summary.append(runningToolDurationNode(groupKey, liveStart || message.timestamp));
   }
+  if (!running && !activityTitle) appendToolAge(summary, message.tools_completed_at_ms);
   if (activityTitle && activityThreadIds(latest).length > 0) {
     summary.classList.add("subagent-link");
     summary.title = tr("openSubagentConversation", { name: activityTitle });
@@ -4403,11 +5368,11 @@ function toolGroupNode(
         if (r.display_input?.type === "fileChange" && Array.isArray(r.display_input?.changes)) {
           for (const change of r.display_input.changes) {
             if (typeof change?.diff === "string")
-              appendPatchDiff(body, change.diff, change.path || "Diff");
+              appendPatchDiff(body, change.diff, change.path || "Diff", change.kind?.type);
           }
           body.appendChild(outputTitle);
         } else if (r.display_input?.operation === "apply_patch" && r.display_input?.patch) {
-          appendPatchDiff(body, r.display_input.patch);
+          appendPatchDiff(body, r.display_input.patch, "Diff", "apply_patch");
           body.appendChild(outputTitle);
         } else {
           const inputTitle = document.createElement("h5");
@@ -4620,6 +5585,35 @@ function setMessageSyncPhase(phase = null) {
   renderMessageTailStatus(changed);
 }
 
+function showMessageLoadFailure(root, error, messages = []) {
+  // Existing turns (including open tools), pending input and the reader's
+  // scroll anchor stay mounted when a replacement snapshot is unavailable.
+  if (root.querySelector(":scope > :not(#outboxTray, .message-tail-status, .message-load-error)"))
+    return;
+  root.querySelector(":scope > .message-load-error")?.remove();
+  const notice = document.createElement("div"),
+    detail = document.createElement("span"),
+    retry = document.createElement("button");
+  notice.className = "empty message-load-error";
+  detail.textContent = error?.message || String(error);
+  retry.type = "button";
+  retry.textContent = tr("retryMessages");
+  retry.onclick = () => run(refreshThread);
+  notice.append(detail, retry);
+  root.appendChild(notice);
+  for (const message of messages) {
+    const text = (message.content || [])
+      .filter((item) => item.kind === "text" && typeof item.text === "string")
+      .map((item) => item.text)
+      .join("\n\n");
+    if (!text) continue;
+    const fallback = document.createElement("article");
+    fallback.className = `message ${message.category || message.role || ""}`;
+    fallback.textContent = text;
+    root.appendChild(fallback);
+  }
+}
+
 function captureMessageElementPosition(element) {
   state.followMessageTail = false;
   state.userScrolled = true;
@@ -4716,7 +5710,7 @@ function layoutTurnGroup(section, group, messageNodes, completed) {
       Boolean(finalNode) &&
       (hiddenNodes.length > 0 || hasFinalTools || hasDeferred || Boolean(usage));
 
-  if (completed && finalNode && group.turnId) {
+  if (completed && finalNode && group.turnId && !silentAssistantFinal(group.messages[finalIndex])) {
     const body = finalNode.querySelector(":scope > .message-body");
     const copy = body?.querySelector(
       ":scope > .message-copy, :scope > .message-tool-row > .message-copy",
@@ -4734,8 +5728,8 @@ function layoutTurnGroup(section, group, messageNodes, completed) {
   section.className = "turn-group";
   section.dataset.turnKey = group.key;
   if (!foldable) {
-    for (const node of messageNodes) {
-      node.hidden = false;
+    for (const [index, node] of messageNodes.entries()) {
+      node.hidden = silentAssistantFinal(group.messages[index]);
       node.classList.remove("has-turn-usage");
       node.style.removeProperty("--turn-stack-depth");
       node.querySelector(":scope > .turn-fold-usage")?.remove();
@@ -4793,6 +5787,9 @@ function layoutTurnGroup(section, group, messageNodes, completed) {
   else tokenUsage.removeAttribute("aria-label");
   tokenUsage.hidden = !usage;
   text.append(label);
+  appendToolAge(text, group.messages.reduce(
+    (latest, message) => Math.max(latest, message.tools_completed_at_ms || 0), 0,
+  ));
   fold.append(text);
   fold.onclick = () => {
     if (!expanded && hasDeferred && group.turnId) {
@@ -4839,7 +5836,9 @@ function layoutTurnGroup(section, group, messageNodes, completed) {
   }
   section.classList.toggle("collapsed", !expanded);
   section.classList.toggle("expanded", expanded);
-  for (const node of messageNodes) node.hidden = !expanded && hiddenNodes.includes(node);
+  for (const [index, node] of messageNodes.entries())
+    node.hidden =
+      silentAssistantFinal(group.messages[index]) || (!expanded && hiddenNodes.includes(node));
   const stack =
     !expanded && userNodes.length > 1
       ? section.querySelector(":scope > .turn-prompt-stack") || document.createElement("div")
@@ -4872,75 +5871,115 @@ async function refreshEditableInterruptedTurn(threadId = state.current?.id) {
   const previous = state.editableInterruptedTurn?.turn_id;
   state.editableInterruptedTurn = turn;
   if (previous !== turn?.turn_id) renderVisibleMessages();
+  syncSubmitAction();
+}
+
+function renderComposerPromptEdit() {
+  const edit = state.composerPromptEdit,
+    composer = document.querySelector(".composer"),
+    bar = $("composerEditBar");
+  composer.classList.toggle("editing-prompt", Boolean(edit));
+  bar.hidden = !edit;
+  if (edit) {
+    $("composerEditTitle").textContent = tr(
+      edit.kind === "interrupted" ? "editInterruptedPrompt" : "rerunPrompt",
+    );
+    $("composerEditHelp").textContent = tr(
+      edit.kind === "interrupted" ? "editInterruptedWarning" : "rerunPromptHelp",
+    );
+  }
+  $("messageText").setAttribute(
+    "aria-label",
+    edit ? $("composerEditTitle").textContent : tr("messagePlaceholder"),
+  );
+  syncSubmitAction();
+  syncVoiceCapability();
+  resizeComposerTextarea();
+}
+
+function cancelComposerPromptEdit({ restoreDraft = true } = {}) {
+  const edit = state.composerPromptEdit;
+  if (!edit) return;
+  state.composerPromptEdit = null;
+  if (restoreDraft && state.current?.id === edit.threadId) $("messageText").value = edit.draft;
+  renderComposerPromptEdit();
+}
+
+function startComposerPromptEdit(kind, threadId, turnId, text) {
+  if (state.current?.id !== threadId || state.composerSubmitting) return;
+  if (state.composerPromptEdit) cancelComposerPromptEdit();
+  state.composerPromptEdit = {
+    kind,
+    threadId,
+    turnId,
+    draft: $("messageText").value,
+  };
+  closeCommandPicker();
+  $("messageText").value = text;
+  renderComposerPromptEdit();
+  $("messageText").focus({ preventScroll: true });
 }
 
 function showInterruptedTurnEditor(threadId, turnId) {
   if (state.current?.id !== threadId || state.editableInterruptedTurn?.turn_id !== turnId) return;
-  const dialog = document.createElement("dialog"),
-    form = document.createElement("form"),
-    title = document.createElement("h2"),
-    warning = document.createElement("p"),
-    textarea = document.createElement("textarea"),
-    actions = document.createElement("div"),
-    cancel = document.createElement("button"),
-    submit = document.createElement("button");
-  dialog.className = "interrupted-turn-dialog";
-  form.method = "dialog";
-  title.textContent = tr("editInterruptedPrompt");
-  warning.textContent = tr("editInterruptedWarning");
-  textarea.value = state.editableInterruptedTurn.text;
-  textarea.setAttribute("aria-label", tr("editInterruptedPrompt"));
-  cancel.type = "button";
-  cancel.textContent = tr("cancel");
-  submit.type = "submit";
-  submit.textContent = tr("editAndRun");
-  actions.append(cancel, submit);
-  form.append(title, warning, textarea, actions);
-  dialog.appendChild(form);
-  document.body.appendChild(dialog);
-  dialog.addEventListener("close", () => dialog.remove(), { once: true });
-  cancel.onclick = () => dialog.close();
-  form.onsubmit = async (event) => {
-    event.preventDefault();
-    const text = textarea.value.trim();
-    if (!text || state.current?.id !== threadId) return;
-    submit.disabled = true;
-    cancel.disabled = true;
-    try {
-      const submissionId = crypto.randomUUID();
-      await command(
-        {
-          command: "interrupted_turn_retry",
-          thread_id: threadId,
-          turn_id: turnId,
-          text: textarea.value,
-          submission_id: submissionId,
-        },
-        false,
-      );
-      state.editableInterruptedTurn = null;
-      state.messageCache.delete(threadId);
-      state.visibleMessages = [];
-      state.hydratedTurns.clear();
-      dialog.close();
-      await openThread(state.current, { quiet: true, preserveView: false });
-    } catch (error) {
-      if (error.message.startsWith("retry_start_failed_after_revert:")) {
-        $("messageText").value = textarea.value;
-        saveDraft(threadId, textarea.value, true);
+  startComposerPromptEdit("interrupted", threadId, turnId, state.editableInterruptedTurn.text);
+}
+
+function showPromptRerunEditor(threadId, turnId, initialText) {
+  startComposerPromptEdit("rerun", threadId, turnId, initialText);
+}
+
+async function submitComposerPromptEdit(retry = null) {
+  const edit = retry
+    ? { kind: "interrupted", threadId: state.current.id, turnId: retry.turn_id }
+    : state.composerPromptEdit;
+  const text = retry ? "" : $("messageText").value;
+  if (!edit || state.composerSubmitting || (!retry && !text.trim()) || state.current?.id !== edit.threadId) return;
+  setComposerSubmitting(true);
+  try {
+    await command(
+      {
+        command: edit.kind === "interrupted" ? "interrupted_turn_retry" : "prompt_rerun",
+        thread_id: edit.threadId,
+        turn_id: edit.turnId,
+        text,
+        submission_id: crypto.randomUUID(),
+      },
+      false,
+    );
+    state.messageCache.delete(edit.threadId);
+    if (state.current?.id !== edit.threadId) return;
+    state.editableInterruptedTurn = null;
+    clearCurrentSessionMessageCaches(edit.threadId);
+    cancelComposerPromptEdit();
+    await openThread(state.current, { quiet: true, preserveView: false });
+  } catch (error) {
+    if (error.message.startsWith("retry_start_failed_after_revert:")) {
+      const draft = retry?.text ?? text;
+      saveDraft(edit.threadId, draft, true);
+      state.messageCache.delete(edit.threadId);
+      if (state.current?.id === edit.threadId) {
         state.editableInterruptedTurn = null;
-        state.messageCache.delete(threadId);
-        state.visibleMessages = [];
-        dialog.close();
-        void openThread(state.current, { quiet: true, preserveView: false });
+        clearCurrentSessionMessageCaches(edit.threadId);
+        cancelComposerPromptEdit();
+        $("messageText").value = draft;
+        resizeComposerTextarea();
+        await openThread(state.current, { quiet: true, preserveView: false });
       }
-      notify(error.message);
-      submit.disabled = false;
-      cancel.disabled = false;
     }
-  };
-  dialog.showModal();
-  textarea.focus();
+    throw error;
+  } finally {
+    setComposerSubmitting(false);
+  }
+}
+
+function sourceSessionLink({ source_thread_id: id, source_thread_title: title }) {
+  const link = document.createElement("a");
+  link.className = "source-session";
+  link.href = sessionHash(id);
+  link.title = id;
+  link.textContent = tr("sentFromSession", { name: title || knownThread(id)?.title || id });
+  return link;
 }
 
 function messageNode(
@@ -4949,6 +5988,7 @@ function messageNode(
   threadId = state.current?.id,
   liveTool = null,
   turnRunning = false,
+  previousGallery = null,
 ) {
   const box = document.createElement("article");
   box.className = `message ${m.category || m.role || ""}${m.goal_trigger ? " goal-trigger" : ""}`;
@@ -4971,6 +6011,7 @@ function messageNode(
   } else head.append(a, b);
   const body = document.createElement("div");
   body.className = "message-body";
+  if (m.source_thread_id) body.appendChild(sourceSessionLink(m));
   const content = m.content || [],
     ordinaryItems = content.filter(
       (item) => !["turn_usage", "memory_citation"].includes(item.kind),
@@ -5042,6 +6083,7 @@ function messageNode(
           })),
           threadId,
           `${toolGroupIdentity(threadId, m)}:images`,
+          previousGallery,
         ),
       );
   } else if (copy) body.appendChild(copy);
@@ -5054,6 +6096,7 @@ function messageNode(
     m.category === "user" &&
     m.turn_id &&
     state.current?.id === threadId &&
+    state.editableInterruptedTurn?.interrupted !== false &&
     state.editableInterruptedTurn?.turn_id === m.turn_id
   ) {
     const edit = document.createElement("button");
@@ -5064,6 +6107,28 @@ function messageNode(
     edit.innerHTML =
       '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 20 4.5-1 10-10-3.5-3.5-10 10L4 20Zm9.5-13.5L17 10"/></svg>';
     edit.onclick = () => showInterruptedTurnEditor(threadId, m.turn_id);
+    box.appendChild(edit);
+  } else if (
+    m.role === "user" &&
+    m.category === "user" &&
+    m.turn_id &&
+    state.current?.id === threadId &&
+    state.activeTurnId !== m.turn_id &&
+    ordinaryItems.filter((item) => item.kind === "text").length === 1
+  ) {
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "interrupted-prompt-edit";
+    edit.title = tr("rerunPrompt");
+    edit.setAttribute("aria-label", edit.title);
+    edit.innerHTML =
+      '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 20 4.5-1 10-10-3.5-3.5-10 10L4 20Zm9.5-13.5L17 10"/></svg>';
+    edit.onclick = () =>
+      showPromptRerunEditor(
+        threadId,
+        m.turn_id,
+        ordinaryItems.find((item) => item.kind === "text").text || "",
+      );
     box.appendChild(edit);
   }
   renderedMessageState.set(box, {
@@ -5193,11 +6258,11 @@ function reconcileMessageNodes(root, response) {
     const key = messageIdentity(message),
       previous = existing.get(key),
       messageActiveToolCallId =
-        message.message_index === activeTarget?.message_index
+        message === activeTarget
           ? activeToolCallId || `active-turn:${state.activeTurnId}`
           : null,
-      messageLiveTool = message.message_index === activeTarget?.message_index ? liveTool : null,
-      messageTurnRunning = message.message_index === activeTarget?.message_index,
+      messageLiveTool = message === activeTarget ? liveTool : null,
+      messageTurnRunning = message === activeTarget,
       previousState = previous ? renderedMessageState.get(previous) : null,
       signature = JSON.stringify(message);
     if (
@@ -5214,6 +6279,7 @@ function reconcileMessageNodes(root, response) {
       state.current?.id,
       messageLiveTool,
       messageTurnRunning,
+      previous?.querySelector(".tool-image-preview-list"),
     );
     preserveToolDisclosure(previousToolGroups, previousToolDetails, next);
     messageNodes.set(key, next);
@@ -5248,6 +6314,7 @@ function reconcileMessageNodes(root, response) {
     if (section) section.appendChild(notice);
     else nodes.push(notice);
   } else root.querySelector(".live-compaction")?.remove();
+  if (backgroundAgents.agents.length) nodes.push(subagentProgressNode(root, backgroundAgents.agents, tr, openSubagentTarget));
   nodes.push($("outboxTray"));
   if (
     !messages.length &&
@@ -5295,6 +6362,7 @@ function liveCompactionNode(root, progress) {
 }
 
 function clearMessageTimeline() {
+  backgroundAgents.reset(state.current?.id);
   const tray = $("outboxTray");
   $("messages").replaceChildren(tray);
   syncRunningToolDurationTimer();
@@ -5338,6 +6406,8 @@ function activeToolMessage(messages = state.visibleMessages) {
   const visible = latestActivityMessages(messages);
   for (let messageIndex = visible.length - 1; messageIndex >= 0; messageIndex -= 1) {
     const message = visible[messageIndex];
+    if (message.turn_id !== state.activeTurnId) continue;
+    if (message.role === "user") break;
     for (let toolIndex = (message.tools || []).length - 1; toolIndex >= 0; toolIndex -= 1) {
       const tool = message.tools[toolIndex];
       if (state.activeToolCallId) {
@@ -5372,44 +6442,150 @@ function pendingNode(entry) {
   // The dashed outline represents an input that has not yet materialized in
   // the authoritative rollout. Keep it through queueing/accepted/dequeued;
   // reconciliation removes the item only when the user message lands.
-  const submitting = entry.status !== "failed";
+  const submitting = entry.status !== "failed" && entry.action !== "draft";
   box.className = `outbox-item${entry.action === "steer" ? " steer" : ""}${entry.handoff ? " handoff" : ""}${submitting ? " submitting" : ""}`;
   box.dataset.pendingId = entry.id;
-  box.dataset.pendingSignature = JSON.stringify(entry);
+  box.dataset.pendingSignature = JSON.stringify({
+    ...entry,
+    draft_text: undefined,
+    attachments: undefined,
+  });
   const body = document.createElement("div");
   body.className = "message-body";
+  if (entry.source_thread_id) body.appendChild(sourceSessionLink(entry));
   body.appendChild(markdownNode(entry.text, markdownOptions(entry.thread_id || state.current?.id)));
+  const preview = document.createElement("button");
+  preview.type = "button";
+  preview.className = "outbox-preview message-body";
+  preview.title = tr("expandPending");
+  preview.setAttribute("aria-expanded", "false");
+  preview.textContent = body.lastElementChild?.textContent?.trim() || entry.text || tr("expandPending");
+  preview.onclick = (event) => {
+    $("outboxTray").classList.remove("compact");
+    syncOutboxCompactLabel();
+    if (event.detail === 0) {
+      body.tabIndex = -1;
+      body.focus({ preventScroll: true });
+    }
+  };
+  box.appendChild(preview);
   const meta = document.createElement("div"),
     withdrawable =
+      entry.action === "draft" ||
       entry.status === "failed" ||
+      (entry.status === "unconfirmed" && entry.local_submission) ||
       (entry.status === "queued" && ["app_server_queue", "demo_wasm"].includes(entry.source));
   meta.className = "outbox-meta";
-  if (entry.handoff) {
-    const status = document.createElement("div");
-    status.className = "outbox-status";
-    status.textContent = tr(entry.status === "processing" ? "processingShort" : "acceptedShort");
-    status.title = tr(entry.status === "processing" ? "handoffProcessing" : "serverAccepted");
-    meta.appendChild(status);
-  } else {
+  const uncertain = ["unconfirmed", "delivery_unconfirmed", "recovering"].includes(entry.status);
+  if (submitting && !uncertain) {
+    const acknowledged = entry.handoff || ["queued", "accepted", "applied", "processing"].includes(entry.status),
+      signal = document.createElement("span");
+    signal.className = "delivery-signal";
+    signal.dataset.direction = acknowledged ? "return" : "send";
+    signal.title = tr(acknowledged ? "serverAccepted" : "submittingToServer");
+    signal.setAttribute("role", "img");
+    signal.setAttribute("aria-label", signal.title);
+    signal.appendChild(document.createElement("i"));
+    meta.appendChild(signal);
+  }
+  if (entry.action === "steer" && ["accepted", "applied"].includes(entry.status)) {
+    const stage = document.createElement("span");
+    stage.className = "outbox-status";
+    stage.setAttribute("role", "status");
+    stage.textContent = tr(entry.status === "applied" ? "steerIncluded" : "steerWaiting");
+    meta.appendChild(stage);
+    preview.textContent = stage.textContent + " · " + preview.textContent;
+  } else if (!entry.handoff) {
     const mode = document.createElement("span"),
       menu = document.createElement("details"),
       summary = document.createElement("summary"),
       popover = document.createElement("div");
     mode.className = "outbox-mode";
-    mode.textContent = tr(entry.action === "steer" ? "followUp" : "queue");
-    meta.appendChild(mode);
-    if (!withdrawable) {
+    mode.textContent = tr(entry.action === "draft" ? "savedDraft" : entry.action === "steer" ? "followUp" : "queue");
+    if (entry.action === "draft") {
+      const send = document.createElement("button");
+      send.type = "button";
+      send.className = "outbox-steer-action";
+      send.textContent = tr("send");
+      send.onclick = (event) => {
+        event.stopPropagation();
+        run(async () => {
+          send.disabled = true;
+          send.textContent = tr("loading");
+          try {
+            await command({ command: "draft_send", id: entry.id, thread_id: entry.thread_id }, false);
+            if (state.current?.id !== entry.thread_id) return;
+            state.pending = state.pending.filter((item) => item.id !== entry.id || item.action !== "draft");
+            renderPending();
+            await refreshPending();
+          } finally {
+            send.disabled = false;
+            send.textContent = tr("send");
+          }
+        });
+      };
+      meta.appendChild(send);
+    }
+    if (entry.status === "unconfirmed" && entry.retry_request) {
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.textContent = tr("retrySteerSubmission");
+      retry.onclick = () => run(async () => {
+        retry.disabled = true;
+        try {
+          const receipt = await command(entry.retry_request, false);
+          if (receipt.status === "failed")
+            throw new Error(receipt.error || tr("notificationRunFailed"));
+          if (receipt.status === "applied")
+            state.pending = state.pending.filter((item) => item.id !== entry.id);
+          else
+            Object.assign(entry, {
+              status: receipt.status === "steered" ? "accepted" : receipt.status,
+              retry_request: null,
+            });
+          renderPending();
+          await refreshPending();
+        } finally {
+          retry.disabled = false;
+        }
+      });
+      meta.appendChild(retry);
+    }
+    if (entry.status === "failed" && entry.error) {
+      const status = document.createElement("span");
+      status.className = "outbox-status";
+      status.textContent = entry.error;
+      meta.appendChild(status);
+    }
+    const nativeQueue = ["app_server_queue", "demo_wasm"].includes(entry.source);
+    if (
+      entry.status === "unconfirmed" ||
+      entry.status === "delivery_unconfirmed" ||
+      entry.status === "recovering"
+    ) {
       const status = document.createElement("span");
       status.className = "outbox-status";
       status.textContent = tr(
-        entry.status === "accepted"
-          ? "sentCannotWithdraw"
-          : entry.status === "queued"
-            ? "queuedRecovering"
-            : "submittingToServer",
+        entry.status === "recovering" ? "deliveryRecovering" : "deliveryUnconfirmed",
       );
-      status.title = status.textContent;
+      status.title = tr(
+        entry.status === "unconfirmed" ? "deliveryUnconfirmedHelp" : "deliveryRecoveryHelp",
+      );
       meta.appendChild(status);
+    }
+    if (entry.action === "queue" && entry.status === "queued" && nativeQueue) {
+      const convert = document.createElement("button");
+      convert.className = "outbox-steer-action";
+      convert.type = "button";
+      convert.textContent = tr("convertToSteer");
+      convert.onclick = (event) => {
+        event.stopPropagation();
+        run(() => convertPendingToSteer(entry, convert));
+      };
+      meta.appendChild(convert);
+    }
+    meta.appendChild(mode);
+    if (!withdrawable) {
       box.append(meta, body);
       return box;
     }
@@ -5421,15 +6597,29 @@ function pendingNode(entry) {
     const remove = document.createElement("button");
     remove.className = "outbox-delete";
     remove.type = "button";
-    remove.textContent = tr("withdraw");
-    remove.title = tr("deleteRestore");
+    remove.textContent = tr(entry.status === "unconfirmed" ? "restoreDraft" : "withdraw");
+    remove.title = tr(entry.status === "unconfirmed" ? "deliveryUnconfirmedHelp" : "deleteRestore");
     remove.setAttribute("aria-label", remove.title);
     remove.onclick = (event) => {
       event.stopPropagation();
       menu.open = false;
-      run(() => deletePending(entry, remove));
+      run(() =>
+        entry.status === "unconfirmed"
+          ? restoreUnconfirmedPending(entry, remove)
+          : deletePending(entry, remove),
+      );
     };
     popover.appendChild(remove);
+    const drop = document.createElement("button");
+    drop.className = "outbox-delete";
+    drop.type = "button";
+    drop.textContent = tr("dropQueuedMessage");
+    drop.onclick = (event) => {
+      event.stopPropagation();
+      menu.open = false;
+      run(() => dropPending(entry, drop));
+    };
+    popover.appendChild(drop);
     const hasAttachmentSummary = entry.text
       .split("\n")
       .some((line) =>
@@ -5440,10 +6630,10 @@ function pendingNode(entry) {
           "[File attachment]",
         ].includes(line.trim()),
       );
-    const nativeQueue = ["app_server_queue", "demo_wasm"].includes(entry.source);
     const mergeableQueueCount = state.pending.filter(
       (pending) =>
         pending.thread_id === entry.thread_id &&
+        pending.source_thread_id === entry.source_thread_id &&
         pending.action === "queue" &&
         pending.status === "queued" &&
         ["app_server_queue", "demo_wasm"].includes(pending.source) &&
@@ -5475,22 +6665,6 @@ function pendingNode(entry) {
       };
       popover.prepend(merge);
     }
-    if (
-      entry.action === "queue" &&
-      entry.status === "queued" &&
-      nativeQueue &&
-      !hasAttachmentSummary
-    ) {
-      const convert = document.createElement("button");
-      convert.type = "button";
-      convert.textContent = tr("convertToSteer");
-      convert.onclick = (event) => {
-        event.stopPropagation();
-        menu.open = false;
-        run(() => convertPendingToSteer(entry, convert));
-      };
-      popover.prepend(convert);
-    }
     menu.append(summary, popover);
     meta.appendChild(menu);
   }
@@ -5500,11 +6674,15 @@ function pendingNode(entry) {
 function renderPending() {
   const tray = $("outboxTray"),
     entries = state.pending.filter((entry) => entry.thread_id === state.current?.id),
-    displayEntries = [...entries];
+    displayEntries = entries.map((entry) =>
+      entry.preview && (entry.status === "applied" || (entry.action !== "steer" && entry.status === "accepted"))
+        ? { ...entry, handoff: true }
+        : entry,
+    );
   const existingById = new Map([...tray.children].map((node) => [node.dataset.pendingId, node])),
     nodes = displayEntries.map((entry) => {
       const existing = existingById.get(entry.id),
-        signature = JSON.stringify(entry);
+        signature = JSON.stringify({ ...entry, draft_text: undefined, attachments: undefined });
       if (existing?.dataset.pendingSignature === signature) return existing;
       const open = existing?.querySelector(".outbox-menu")?.open,
         node = pendingNode(entry);
@@ -5532,7 +6710,7 @@ let pendingFallbackTimer = null;
 function schedulePendingFallback(reset = false) {
   const shouldPoll =
     state.eventStreamConnected &&
-    state.pending.some((entry) => entry.thread_id === state.current?.id);
+    state.pending.some((entry) => entry.thread_id === state.current?.id && entry.action !== "draft");
   if (reset || !shouldPoll) {
     clearTimeout(pendingFallbackTimer);
     pendingFallbackTimer = null;
@@ -5562,42 +6740,79 @@ function mergePendingResponse(
   messages,
   preserveLocal = true,
   authoritativeMessages = visibleTimelineMessages(state.visibleMessages, state.leadingTurnUsers),
+  appliedIds = [],
 ) {
-  const remote = Array.isArray(messages) ? messages : [];
-  if (!preserveLocal) return reconcilePendingMessages(remote, authoritativeMessages);
-  return reconcilePendingMessages(
-    mergePendingSnapshot(remote, state.pending, state.pendingInFlight),
-    authoritativeMessages,
-  );
+  const applied = new Set(appliedIds);
+  const remote = (Array.isArray(messages) ? messages : []).filter((entry) => {
+    if (entry.action !== "steer") return true;
+    return !applied.has(entry.id) && !state.steerReceipts?.has(entry.thread_id + "/" + entry.id) &&
+      !state.pending.some((old) => old.id === entry.id && old.status === "applied");
+  });
+  const previews = state.pending.filter((entry) => entry.preview &&
+    (applied.has(entry.id) || entry.status === "applied") &&
+    !remote.some((item) => item.id === entry.id))
+    .map((entry) => ({ ...entry, status: "applied", handoff: true }));
+  const pending = preserveLocal
+    ? mergePendingSnapshot(remote, state.pending.filter((entry) =>
+        !applied.has(entry.id) && entry.status !== "applied"), state.pendingInFlight)
+    : remote;
+  return reconcilePendingMessages([...pending, ...previews], authoritativeMessages);
 }
 let pendingSnapshotGeneration = 0;
 let pendingAppliedGeneration = 0;
+let pendingStream = false;
+let pendingRevision = 0;
+function applyPendingSnapshot(threadId, snapshot, generation, preserve = true) {
+  if (threadId !== state.current?.id || !Array.isArray(snapshot.messages)) return;
+  if (generation < pendingAppliedGeneration || (snapshot.revision && snapshot.revision <= pendingRevision)) return;
+  pendingAppliedGeneration = generation;
+  pendingRevision = snapshot.revision || pendingRevision;
+  state.pending = mergePendingResponse(snapshot.messages, preserve, undefined, snapshot.applied_ids);
+  renderPending();
+}
 async function refreshPending({ preserveOptimistic = true } = {}) {
   const threadId = state.current?.id || null,
     generation = ++pendingSnapshotGeneration;
   const r = await command({ command: "pending_messages", thread_id: threadId }, false);
-  if (generation < pendingAppliedGeneration || threadId !== (state.current?.id || null)) return;
-  pendingAppliedGeneration = generation;
-  state.pending = mergePendingResponse(r.messages, preserveOptimistic);
-  renderPending();
+  applyPendingSnapshot(threadId, r, generation, preserveOptimistic);
 }
 async function deletePending(entry, button) {
   if (state.current?.id !== entry.thread_id) throw new Error(tr("pendingWrongSession"));
+  const attachmentCount =
+    entry.attachments?.length ??
+    entry.text
+      .split("\n")
+      .filter((line) => /^\[(?:Image|Audio|Pasted text|File) attachment\]$/.test(line.trim()))
+      .length;
+  if (state.composerAttachments.length + attachmentCount > MAX_COMPOSER_ATTACHMENTS)
+    throw new Error(tr("attachmentLimit"));
   button.disabled = true;
   try {
     const r = await command(
       { command: "pending_message_delete", id: entry.id, thread_id: entry.thread_id },
       false,
     );
-    if (state.current?.id !== entry.thread_id) return;
-    const text = typeof r.text === "string" ? r.text : entry.text;
-    $("messageText").value = text;
-    resizeComposerTextarea();
+    const active = state.current?.id === entry.thread_id;
+    const restored = restorePendingDraft(
+      active ? $("messageText").value : state.drafts.get(entry.thread_id) || "",
+      active ? state.composerAttachments : state.attachmentDrafts.get(entry.thread_id) || [],
+      entry.draft_text ?? r.text ?? entry.text,
+      entry.attachments ?? r.attachments,
+      MAX_COMPOSER_ATTACHMENTS,
+    );
+    if (!restored) throw new Error(tr("attachmentLimit"));
+    const text = restored.text;
+    state.attachmentDrafts.set(entry.thread_id, restored.attachments);
     saveDraft(entry.thread_id, text, true);
-    setSendMode(r.message_action === "queue" || !currentThreadWritable() ? "send" : "steer", false);
     state.pending = state.pending.filter(
       (item) => item.id !== entry.id || item.thread_id !== entry.thread_id,
     );
+    if (!active) return;
+    $("messageText").value = text;
+    state.composerAttachments = restored.attachments;
+    renderComposerAttachments();
+    resizeComposerTextarea();
+    setSendMode(r.message_action === "draft" ? "draft" : r.message_action === "queue" || !currentThreadWritable() ? "send" : "steer", false);
     renderPending();
     $("messageText").focus();
     $("messageText").setSelectionRange(text.length, text.length);
@@ -5609,6 +6824,60 @@ async function deletePending(entry, button) {
       await refreshPending({ preserveOptimistic: false }).catch(() => {});
       await openThread(state.current, { quiet: true, preserveView: true }).catch(() => {});
     }
+    throw error;
+  } finally {
+    if (button.isConnected) button.disabled = false;
+  }
+}
+async function restoreUnconfirmedPending(entry, button) {
+  if (state.current?.id !== entry.thread_id) throw new Error(tr("pendingWrongSession"));
+  button.disabled = true;
+  try {
+    const restored = restorePendingDraft(
+      $("messageText").value,
+      state.composerAttachments,
+      entry.draft_text ?? entry.text,
+      entry.attachments,
+      MAX_COMPOSER_ATTACHMENTS,
+    );
+    if (!restored) throw new Error(tr("attachmentLimit"));
+    state.pending = state.pending.filter((item) => item.id !== entry.id);
+    $("messageText").value = restored.text;
+    state.composerAttachments = restored.attachments;
+    state.attachmentDrafts.set(entry.thread_id, restored.attachments);
+    saveDraft(entry.thread_id, restored.text, true);
+    renderComposerAttachments();
+    resizeComposerTextarea();
+    renderPending();
+    $("messageText").focus();
+    notify(tr("deliveryUnconfirmedRestored"));
+  } finally {
+    if (button.isConnected) button.disabled = false;
+  }
+}
+async function dropPending(entry, button) {
+  if (state.current?.id !== entry.thread_id) throw new Error(tr("pendingWrongSession"));
+  button.disabled = true;
+  try {
+    if (entry.status !== "unconfirmed") {
+      await command(
+        {
+          command: "pending_message_delete",
+          id: entry.id,
+          thread_id: entry.thread_id,
+          discard: true,
+        },
+        false,
+      );
+    }
+    state.pending = state.pending.filter(
+      (item) => item.id !== entry.id || item.thread_id !== entry.thread_id,
+    );
+    renderPending();
+    notify(tr("queuedMessageDropped"));
+  } catch (error) {
+    if (state.current?.id === entry.thread_id)
+      await refreshPending({ preserveOptimistic: false }).catch(() => {});
     throw error;
   } finally {
     if (button.isConnected) button.disabled = false;
@@ -5629,6 +6898,10 @@ async function convertPendingToSteer(entry, button) {
       { command: "pending_message_delete", id: entry.id, thread_id: entry.thread_id },
       false,
     );
+    const text = entry.draft_text ?? withdrawn.text;
+    const attachments = entry.attachments?.length
+      ? entry.attachments
+      : (withdrawn.attachments ?? entry.attachments ?? []);
     state.pending = state.pending.filter(
       (item) => item.id !== entry.id || item.thread_id !== entry.thread_id,
     );
@@ -5636,10 +6909,15 @@ async function convertPendingToSteer(entry, button) {
     state.pending.push({
       id: submissionId,
       thread_id: entry.thread_id,
-      text: withdrawn.text,
+      source_thread_id: entry.source_thread_id,
+      text: pendingInputSummary(text, attachments),
       action: "steer",
       status: "steering",
+      preview: true,
       source: "web_optimistic",
+      local_submission: true,
+      draft_text: text,
+      attachments,
       after_message_index: state.lastMessageIndex ?? -1,
     });
     state.pendingInFlight.add(submissionId);
@@ -5649,8 +6927,9 @@ async function convertPendingToSteer(entry, button) {
         {
           command: "steer",
           thread_id: entry.thread_id,
-          text: withdrawn.text,
-          attachments: [],
+          source_thread_id: entry.source_thread_id,
+          text,
+          attachments,
           submission_id: submissionId,
         },
         false,
@@ -5658,15 +6937,29 @@ async function convertPendingToSteer(entry, button) {
     } catch (error) {
       state.pending = state.pending.filter((item) => item.id !== submissionId);
       await refreshPending({ preserveOptimistic: false }).catch(() => renderPending());
-      if (state.current?.id === entry.thread_id) {
-        $("messageText").value = withdrawn.text;
-        saveDraft(entry.thread_id, withdrawn.text, true);
+      const active = state.current?.id === entry.thread_id;
+      const restored = restorePendingDraft(
+        active ? $("messageText").value : state.drafts.get(entry.thread_id) || "",
+        active ? state.composerAttachments : state.attachmentDrafts.get(entry.thread_id) || [],
+        text,
+        attachments,
+        Number.MAX_SAFE_INTEGER,
+      );
+      state.attachmentDrafts.set(entry.thread_id, restored.attachments);
+      saveDraft(entry.thread_id, restored.text, true);
+      if (active) {
+        $("messageText").value = restored.text;
+        state.composerAttachments = restored.attachments;
+        renderComposerAttachments();
         setSendMode("steer", false);
         resizeComposerTextarea();
       }
       throw new Error(`${tr("convertFailedRestored")} ${error.message || error}`);
     }
     state.pendingInFlight.delete(submissionId);
+    const converted = state.pending.find((item) => item.id === submissionId);
+    if (converted?.status === "steering") converted.status = "accepted";
+    renderPending();
     notify(tr("queueConverted"));
     try {
       if (state.current?.id === entry.thread_id)
@@ -5688,7 +6981,18 @@ async function mergePendingMessages(entry, button) {
       { command: "pending_messages_merge", id: entry.id, thread_id: entry.thread_id },
       false,
     );
-    await refreshPending({ preserveOptimistic: false });
+    if (state.current?.id === entry.thread_id) {
+      if (Array.isArray(result.removed_ids)) {
+        pendingAppliedGeneration = ++pendingSnapshotGeneration;
+        const removed = new Set(result.removed_ids);
+        state.pending = state.pending.filter((item) =>
+          item.thread_id !== entry.thread_id || !removed.has(item.id));
+        renderPending();
+        await refreshPending();
+      } else {
+        await refreshPending({ preserveOptimistic: false });
+      }
+    }
     notify(tr("queuedMessagesMerged", { count: result.merged_count }));
   } finally {
     if (button.isConnected) button.disabled = false;
@@ -5704,6 +7008,37 @@ function olderButton() {
   button.onclick = () => run(loadOlder);
   return button;
 }
+// Only a rendered, visible tail may acknowledge its own revision. Never
+// retry an old view with a newer receipt after an app-server conflict.
+let readCandidate = null, readTimer = null;
+function scheduleVisibleRead() {
+  if (!readCandidate) return;
+  clearTimeout(readTimer);
+  const candidate = readCandidate;
+  readTimer = setTimeout(async () => {
+    if (candidate !== readCandidate || state.current?.id !== candidate.id ||
+        document.hidden || !document.hasFocus() || $("scrim").classList.contains("show") ||
+        document.querySelector("dialog[open]") || messageBottomDistance(messageScrollMetrics()) > 16)
+      return;
+    const tail = $("messages").querySelector(`.message[data-message-index="${candidate.index}"]`);
+    if (!tail || !tail.getClientRects().length) return;
+    const rect = tail.getBoundingClientRect();
+    const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.bottom - 4);
+    if (!tail.contains(hit)) return;
+    readCandidate = null;
+    try {
+      await command({ command: "thread_mark_read", thread_id: candidate.id, revision: candidate.revision }, false);
+      refreshPriority();
+    } catch {
+      // A new result may have changed the revision. Leave it unread.
+      refreshPriority();
+    }
+  }, 600);
+}
+window.addEventListener("focus", scheduleVisibleRead);
+document.addEventListener("visibilitychange", scheduleVisibleRead);
+document.addEventListener("close", scheduleVisibleRead, true);
+
 async function fetchMessages(before = null, limit = state.pageSize) {
   const started = performance.now(),
     result = await command(
@@ -5780,10 +7115,13 @@ async function hydrateTurn(turnId, { render = false } = {}) {
             .map((message) => [message.message_index, message]),
         );
         if (!messages.size) throw new Error(tr("historyOutOfSync"));
+        if (state.hydratingTurns.get(key) !== request) return null;
         state.hydratedTurns.set(key, messages);
         return messages;
       })
-      .finally(() => state.hydratingTurns.delete(key));
+      .finally(() => {
+        if (state.hydratingTurns.get(key) === request) state.hydratingTurns.delete(key);
+      });
     state.hydratingTurns.set(key, request);
   }
   if (request) await request;
@@ -5824,16 +7162,20 @@ function applyMessagePageState(result) {
   state.historyEnd = result.page.end;
   state.historyTotal = result.page.total;
 }
+try { state.keepTask = localStorage.getItem("composer.keepTask") !== "off"; }
+catch { state.keepTask = true; }
+
 function setSendMode(mode, automatic = false) {
   $("sendMode").value = mode;
   state.modeAutomatic = automatic;
   const button = $("sendModeToggle"),
-    isSteer = mode === "steer",
-    nextMode = isSteer ? "send" : "steer";
+    keep = mode === "steer" && state.keepTask;
   button.dataset.mode = mode;
-  button.textContent = tr(isSteer ? "followUp" : "queue");
-  button.title = tr(nextMode === "send" ? "switchToQueue" : "switchToSteer");
-  button.setAttribute("aria-label", button.title);
+  button.textContent = tr(mode === "draft" ? "savedDraft" : mode === "steer" ? "followUp" : "queue") + (keep ? "!" : "");
+  button.title = keep ? tr("keepTask") : tr("sendModeAria");
+  button.setAttribute("aria-label", button.textContent + " · " + button.title);
+  for (const option of $("deliveryMenu").children)
+    option.setAttribute("aria-pressed", String(option.dataset.mode === (keep ? "keep" : mode)));
 }
 function usesDocumentMessageScroll() {
   return documentOwnsMessageScroll({
@@ -5877,12 +7219,15 @@ function settleMessageInteraction() {
     if (state.followMessageTail) scheduleMessageTailLock();
   }, 180);
 }
+function editingInDocumentViewport() {
+  return usesDocumentMessageScroll() && document.activeElement === $("messageText");
+}
 function applyMessageTailLock() {
-  if (!state.followMessageTail || messageUserInteracting) return;
+  if (!state.followMessageTail || messageUserInteracting || editingInDocumentViewport()) return;
   setMessageScrollTop(messageBottomScrollTop(messageScrollMetrics()), "auto");
 }
 function scheduleMessageTailLock() {
-  if (!state.followMessageTail || messageUserInteracting) return;
+  if (!state.followMessageTail || messageUserInteracting || editingInDocumentViewport()) return;
   cancelAnimationFrame(messageTailFrame);
   cancelAnimationFrame(messageTailSettleFrame);
   messageTailFrame = requestAnimationFrame(() => {
@@ -5897,6 +7242,7 @@ function scheduleMessageTailLock() {
 function scrollMessagesToBottom(behavior = "auto") {
   state.userScrolled = false;
   state.followMessageTail = true;
+  if (editingInDocumentViewport()) return;
   setMessageScrollTop(messageBottomScrollTop(messageScrollMetrics()), behavior);
   scheduleMessageTailLock();
 }
@@ -6024,7 +7370,7 @@ async function refreshComposerStatus() {
   try {
     r = await command({ command: "composer_status", thread_id: threadId }, false);
   } catch (error) {
-    if (state.current?.id === threadId) setUsageUnavailable(error);
+    if (state.current?.id === threadId && !error?.transport) setUsageUnavailable(error);
     return;
   }
   if (state.current?.id !== threadId) return;
@@ -6126,7 +7472,7 @@ async function refreshWorkspaceDiff(force = false) {
     state.lastWorkspaceDiffRefresh = Date.now();
     renderWorkspaceDiff(summary);
   } catch (error) {
-    if (state.current?.id !== threadId) return;
+    if (state.current?.id !== threadId || error?.transport) return;
     button.hidden = false;
     button.classList.remove("dirty");
     button.textContent = error.message.startsWith("not_git_repository")
@@ -6163,13 +7509,28 @@ async function applyThreadSettings() {
   await refreshComposerStatus();
   notify(tr("switchedModel", { model, effort }));
 }
+const backgroundAgents = subagentProgress();
 async function refreshActivity() {
   if (!state.current || state.current.projectless_draft) return null;
   const threadId = state.current.id,
+    requestedOverlay = state.liveActivityOverlay,
+    agentVersion = backgroundAgents.request(),
     r = await command({ command: "thread_activity", thread_id: threadId }, false);
   if (state.current?.id !== threadId) return null;
+  if (requestedOverlay !== state.liveActivityOverlay) return null;
+  const openChild = state.subagentConversation?.id;
+  const oldChild = openChild && backgroundAgents.agents.find((agent) => agent.id === openChild);
+  const wasTracking = backgroundAgents.tracking;
+  const agentsChanged = backgroundAgents.snapshot(threadId, agentVersion, r.subagents || []);
+  if (openChild && agentsChanged) {
+    const child = backgroundAgents.agents.find((agent) => agent.id === openChild);
+    if (child && JSON.stringify(oldChild) !== JSON.stringify(child))
+      scheduleSubagentConversationRefresh(openChild);
+  }
+  if (wasTracking !== backgroundAgents.tracking) scheduleActivityFallback();
   const activity = r.activity,
     previous = state.activityFileLen,
+    previousActiveTurnId = state.activeTurnId,
     previousPhase = state.activityPhase,
     previousToolCallId = state.activeToolCallId;
   state.rolloutModel = activity.model || null;
@@ -6201,11 +7562,12 @@ async function refreshActivity() {
     authoritativeActive,
     state.activeTurnId,
   );
+  if (state.activeTurnId !== previousActiveTurnId) scheduleAsyncQuestionRefresh();
   state.activityPhase =
     state.liveCompaction?.phase === "running" ? "compacting" : projection.activityPhase;
   state.activeTool = projection.activeTool;
   state.activeToolCallId = projection.activeToolCallId;
-  if (previousPhase !== state.activityPhase || previousToolCallId !== state.activeToolCallId) {
+  if (agentsChanged || previousPhase !== state.activityPhase || previousToolCallId !== state.activeToolCallId) {
     const followTail = shouldFollowMessageTail(state.followMessageTail);
     renderVisibleMessages();
     if (followTail) requestAnimationFrame(scheduleMessageTailLock);
@@ -6243,6 +7605,7 @@ async function pollActivity() {
       state.pendingChanges = true;
       showActivity();
       refreshWorkspaceDiff().catch(() => {});
+      refreshAsyncQuestions(state.current.id).catch(() => {});
     }
     if (state.pendingChanges) {
       const refreshDelay = 400 - (Date.now() - state.lastMessageRefresh);
@@ -6253,7 +7616,7 @@ async function pollActivity() {
       await openThread(state.current, { quiet: true, preserveView: true });
       return;
     }
-    await refreshPending();
+    if (!pendingStream) await refreshPending();
   } finally {
     state.polling = false;
   }
@@ -6262,10 +7625,12 @@ let activityFallbackTimer = null;
 function scheduleActivityFallback() {
   clearTimeout(activityFallbackTimer);
   activityFallbackTimer = null;
-  if (state.eventStreamConnected || !state.current || state.current.projectless_draft) return;
-  const hasPending = state.pending.some((entry) => entry.thread_id === state.current.id);
+  if (!state.current || state.current.projectless_draft) return;
+  if (state.eventStreamConnected && (document.hidden || (!backgroundAgents.tracking && !state.pendingChanges))) return;
+  const hasPending = state.pending.some((entry) => entry.thread_id === state.current.id && entry.action !== "draft");
   let delay = 10_000;
   if (document.hidden) delay = 30_000;
+  else if (state.eventStreamConnected) delay = backgroundAgents.tracking ? 5000 : 10_000;
   else if (state.activeTurnId || hasPending) delay = 1500;
   activityFallbackTimer = setTimeout(async () => {
     activityFallbackTimer = null;
@@ -6282,6 +7647,7 @@ let eventRefreshTimer = null;
 function scheduleEventRefresh(threadId, immediate = false, delay = null) {
   if (threadId !== state.current?.id) return;
   state.pendingChanges = true;
+  if (eventRefreshTimer && !immediate) return;
   clearTimeout(eventRefreshTimer);
   eventRefreshTimer = setTimeout(
     () => {
@@ -6345,12 +7711,36 @@ function handleTemporaryAppServerEvent(method, params, threadId) {
   return true;
 }
 
+function resumeModelPhase() {
+  state.liveAppServerTool = null;
+  state.activityPhase = "model";
+  state.activeTool = null;
+  state.activeToolCallId = null;
+  state.liveActivityOverlay = activeActivityOverlay(state.activeTurnId, "model");
+  renderVisibleMessages();
+  showActivity();
+}
 function handleBridgeEvent(event) {
+  unifiedAgentUi.onEvent(event);
+  if (event?.type === "bridge_event_gap" ||
+      (event?.type === "bridge_event_stream" && event.status !== "ready")) {
+    state.liveActivityOverlay = null;
+    state.liveAppServerTool = null;
+  }
   if (event?.type === "bridge_event_stream") {
     state.eventStreamConnected = event.status === "ready";
+    if (state.eventStreamConnected) refreshPriority();
+    pendingStream = state.eventStreamConnected && event.pending_snapshots === true;
+    pendingRevision = 0;
+    pendingAppliedGeneration = ++pendingSnapshotGeneration;
+    if (pendingStream) watchPending(state.current?.id);
     scheduleActivityFallback();
     schedulePendingFallback(true);
     scheduleTasksFallback();
+    if (state.eventStreamConnected && state.current?.id) {
+      refreshAsyncQuestions(state.current.id).catch(() => {});
+      if (state.pendingChanges) scheduleEventRefresh(state.current.id, true);
+    }
     if (!state.eventStreamConnected) {
       setMessageSyncPhase("reconnecting");
       state.pendingChanges = true;
@@ -6358,12 +7748,18 @@ function handleBridgeEvent(event) {
     }
     return;
   }
+  if (event?.type === "bridge_pending_snapshot") {
+    applyPendingSnapshot(event.thread_id, event, ++pendingSnapshotGeneration);
+    return;
+  }
   if (event?.type === "bridge_event_gap") {
+    if (state.current?.id) refreshPending().catch(() => {});
     setMessageSyncPhase("reconnecting");
     state.lastMessageRefresh = 0;
     for (const threadId of state.taskTrackedIds) state.taskDirtyIds.add(threadId);
     scheduleTasksRefresh(0);
     scheduleEventRefresh(state.current?.id, true);
+    if (state.current?.id) refreshAsyncQuestions(state.current.id).catch(() => {});
     loadProjects().catch(() => {});
     return;
   }
@@ -6386,6 +7782,7 @@ function handleBridgeEvent(event) {
   }
   if (event?.type === "bridge_thread_activity_snapshot") {
     if (!Array.isArray(event.active_thread_ids)) return;
+    const refreshProjects = hasNewActiveThreads(state.threadRunStates, event.active_thread_ids);
     state.updatingThreads.clear();
     state.threadRunStates.clear();
     const snapshotIds = new Set(
@@ -6408,6 +7805,7 @@ function handleBridgeEvent(event) {
     for (const threadId of event.active_thread_ids) {
       if (typeof threadId === "string" && threadId) setThreadRunState(threadId, "active");
     }
+    if (refreshProjects) scheduleProjectRefresh();
     renderProjects();
     renderTaskOverviews();
     return;
@@ -6418,9 +7816,23 @@ function handleBridgeEvent(event) {
     params = message.params || {},
     threadId = params.threadId || null;
   if (!method) return;
+  const committedInput = method === "item/completed" && params.item?.type === "userMessage";
+  if (committedInput && threadId === state.current?.id) state.inputRevision++;
+  if (threadId && committedInput && recordSteerReceipt(state, threadId, params.item))
+    renderPending();
+  if (threadId === state.current?.id && (method === "item/started" || method === "item/completed") && backgroundAgents.event(threadId, params.item)) {
+    renderVisibleMessages();
+    scheduleActivityFallback();
+  }
+  if (method === "thread/settings/updated" && threadId === state.current?.id && $("tools").classList.contains("open"))
+    syncApprovalMode(null, true);
+  if (method === "error" && threadId === state.current?.id) {
+    if (!state.activeTurnId || params.turnId === state.activeTurnId)
+      setTurnError(threadId, params.turnId, params.error, Boolean(params.willRetry));
+  }
   if (
     method === "item/completed" &&
-    threadId === state.current?.id &&
+    threadId &&
     params.item?.type === "agentMessage" &&
     params.item?.delivery === "async" &&
     Array.isArray(params.item.questions) &&
@@ -6428,7 +7840,7 @@ function handleBridgeEvent(event) {
   ) {
     const questions = asyncQuestionsByThread.get(threadId) || [];
     if (!questions.some((entry) => entry.item_id === params.item.id)) {
-      asyncQuestionStateVersion++;
+      if (threadId === state.current?.id) asyncQuestionStateVersion++;
       asyncQuestionsByThread.set(threadId, [
         {
           item_id: params.item.id,
@@ -6437,7 +7849,18 @@ function handleBridgeEvent(event) {
         },
         ...questions,
       ]);
-      renderAsyncQuestion();
+      if (threadId === state.current?.id) renderAsyncQuestion();
+      if (pinLayout.show_priority) renderProjects();
+    }
+  }
+  if (method === "item/completed" && threadId && threadId === state.current?.id &&
+      params.item?.type === "agentMessage" && params.item.delivery === "async" &&
+      !params.item.questions?.length && params.item.id && params.item.text?.trim()) {
+    const notices = asyncNoticesByThread.get(threadId) || [];
+    if (!notices.some((entry) => entry.item_id === params.item.id)) {
+      asyncQuestionStateVersion++;
+      asyncNoticesByThread.set(threadId, [{ item_id: params.item.id, text: params.item.text }, ...notices]);
+      renderAsyncNotice();
     }
   }
   if (threadId && handleTemporaryAppServerEvent(method, params, threadId)) return;
@@ -6453,9 +7876,12 @@ function handleBridgeEvent(event) {
     return;
   }
   if (threadId && state.taskTrackedIds.has(threadId)) markTaskDirty(threadId);
+  if (threadId && ["thread/readState/changed", "thread/status/changed", "turn/started",
+    "turn/completed", "thread/archived", "thread/unarchived"].includes(method)) refreshPriority();
   if (method === "thread/status/changed" && threadId) {
     updateThreadLiveFromStatus(threadId, params.status);
   } else if (method === "turn/started" && threadId) {
+    clearTurnError(threadId);
     state.liveCompaction = updateCompactionProgress(state.liveCompaction, method, params);
     if (threadId === state.current?.id && state.editableInterruptedTurn) {
       state.editableInterruptedTurn = null;
@@ -6478,6 +7904,7 @@ function handleBridgeEvent(event) {
       renderAsyncQuestion();
     }
   } else if (method === "item/started" && threadId === state.current?.id) {
+    if (endsToolPhase(state, method, params)) resumeModelPhase();
     if (params.item?.type === "contextCompaction") {
       state.liveCompaction = updateCompactionProgress(state.liveCompaction, method, params);
       state.authoritativeThreadActive.set(threadId, true);
@@ -6525,15 +7952,7 @@ function handleBridgeEvent(event) {
     }
     const completedTool = appServerItemTool(params.item);
     if (completedTool?.id) liveCommandOutputs.delete(completedTool.id);
-    if (completedTool && state.liveAppServerTool?.id === completedTool.id) {
-      state.liveAppServerTool = null;
-      state.activityPhase = "model";
-      state.activeTool = null;
-      state.activeToolCallId = null;
-      state.liveActivityOverlay = activeActivityOverlay(state.activeTurnId, "model");
-      renderVisibleMessages();
-      showActivity();
-    }
+    if (endsToolPhase(state, method, params, completedTool?.id)) resumeModelPhase();
   } else if (method === "thread/tokenUsage/updated" && threadId === state.current?.id) {
     const usage = params.tokenUsage || {};
     state.modelContextWindow = Number(usage.modelContextWindow || 0) || state.modelContextWindow;
@@ -6558,6 +7977,9 @@ function handleBridgeEvent(event) {
     if (completionIsCurrent) {
       state.authoritativeThreadActive.set(threadId, false);
       setThreadRunState(threadId, runState);
+      if (params.turn?.error) setTurnError(threadId, completedTurnId, params.turn.error, false);
+      else if (runState === "failed") setTurnError(threadId, completedTurnId, null, false);
+      else clearTurnError(threadId);
     }
     notifyTurnFinished(threadId, runState, params.turn?.id);
     renderProjects();
@@ -6573,8 +7995,12 @@ function handleBridgeEvent(event) {
       renderAsyncQuestion();
     }
   }
+  if (method === "thread/reverted" && threadId) {
+    if (threadId === state.current?.id) clearCurrentSessionMessageCaches(threadId);
+    else state.messageCache.delete(threadId);
+  }
   if (method === "thread/queue/changed" && threadId === state.current?.id) {
-    refreshPending().catch(() => {});
+    if (!pendingStream) refreshPending().catch(() => {});
     refreshEditableInterruptedTurn(threadId).catch(() => {});
   }
   if (method === "thread/goal/updated" && threadId === state.current?.id) {
@@ -6593,7 +8019,7 @@ function handleBridgeEvent(event) {
       method === "thread/status/changed" ||
       method === "thread/reverted")
   ) {
-    scheduleEventRefresh(threadId, method === "turn/completed");
+    scheduleEventRefresh(threadId, committedInput || method === "turn/completed");
   }
 }
 function updateThreadLiveFromStatus(threadId, status) {
@@ -6627,6 +8053,44 @@ function resetHorizontalPosition() {
   document.body.scrollLeft = 0;
   window.scrollTo(0, window.scrollY);
 }
+// Measure wrapping without collapsing the live editor around an IME selection.
+function fitComposerText(textarea, minimum, limit) {
+  const width = textarea.offsetWidth;
+  if (!width) return;
+  const shell = textarea.parentElement;
+  let measure = shell.querySelector(".composer-text-measure");
+  if (!measure) {
+    measure = document.createElement("textarea");
+    measure.className = "composer-text-measure";
+    measure.inert = true;
+    measure.tabIndex = -1;
+    measure.setAttribute("aria-hidden", "true");
+    shell.appendChild(measure);
+  }
+  measure.style.width = `${width}px`;
+  if (measure.value !== textarea.value) measure.value = textarea.value;
+  const previousHeight = textarea.clientHeight;
+  const contentHeight = measure.scrollHeight;
+  if (textarea.closest(".keyboard-fallback")) limit = Math.min(limit, 96);
+  const height = Math.ceil(Math.max(minimum, Math.min(contentHeight, limit)));
+  textarea.style.height = `${height}px`;
+  textarea.style.overflowY = contentHeight > height ? "auto" : "hidden";
+  if (document.activeElement !== textarea || textarea.clientHeight >= previousHeight ||
+      contentHeight <= textarea.clientHeight) return;
+
+  // A keyboard or candidate-bar resize does not generate a native caret move.
+  // Scroll only the editor; leave the selection and marked IME text untouched.
+  const caret = textarea.selectionDirection === "backward"
+    ? textarea.selectionStart : textarea.selectionEnd;
+  measure.value = textarea.value.slice(0, caret);
+  const style = getComputedStyle(textarea);
+  const bottom = measure.scrollHeight - parseFloat(style.paddingBottom);
+  const top = bottom - parseFloat(style.lineHeight);
+  if (bottom > textarea.scrollTop + textarea.clientHeight)
+    textarea.scrollTop = bottom - textarea.clientHeight + parseFloat(style.paddingBottom);
+  else if (top < textarea.scrollTop)
+    textarea.scrollTop = top - parseFloat(style.paddingTop);
+}
 function resizeComposerTextarea() {
   const textarea = $("messageText"),
     composer = document.querySelector(".composer"),
@@ -6636,48 +8100,15 @@ function resizeComposerTextarea() {
   shell.classList.toggle("has-text", Boolean(textarea.value || state.composerAttachments.length));
   syncComposerPlaceholder();
   const minimum = usesDocumentMessageScroll() ? 56 : 44;
-  textarea.style.height = `${minimum}px`;
   const viewportHeight = window.visualViewport?.height || window.innerHeight,
-    composerChrome = Math.max(0, composer.getBoundingClientRect().height - minimum),
-    available = Math.max(
-      minimum,
-      viewportHeight - threadHead.getBoundingClientRect().height - composerChrome - 16,
-    ),
-    desktopLimit = Math.min(320, viewportHeight * 0.34),
-    limit = usesDocumentMessageScroll() ? available : desktopLimit,
-    height = Math.min(Math.max(minimum, textarea.scrollHeight), limit);
-  textarea.style.height = `${Math.ceil(height)}px`;
-  textarea.style.overflowY = textarea.scrollHeight > height + 1 ? "auto" : "hidden";
+    composerChrome = Math.max(0, composer.offsetHeight - textarea.offsetHeight),
+    available = viewportHeight - threadHead.offsetHeight - composerChrome - 16,
+    desktopLimit = Math.min(320, viewportHeight * 0.34);
+  fitComposerText(textarea, minimum, usesDocumentMessageScroll() ? available : desktopLimit);
 }
 function resizeComposerAfterViewportChange() {
-  if (document.activeElement === $("messageText")) syncFocusedComposerViewport();
-  else resizeComposerTextarea();
-}
-
-let focusedComposerFrame = 0;
-function syncFocusedComposerViewport() {
-  const composer = document.querySelector(".composer"),
-    main = document.querySelector("main"),
-    viewport = window.visualViewport;
-  if (
-    !composer ||
-    !main ||
-    !usesDocumentMessageScroll() ||
-    document.activeElement !== $("messageText")
-  ) {
-    composer?.classList.remove("viewport-anchored");
-    composer?.style.removeProperty("--composer-viewport-top");
-    return;
-  }
-  cancelAnimationFrame(focusedComposerFrame);
-  focusedComposerFrame = requestAnimationFrame(() => {
-    const pageTop = viewport?.pageTop ?? window.scrollY + (viewport?.offsetTop || 0),
-      visibleHeight = viewport?.height || window.innerHeight,
-      mainPageTop = main.getBoundingClientRect().top + window.scrollY,
-      top = Math.max(0, pageTop + visibleHeight - composer.offsetHeight - mainPageTop);
-    composer.style.setProperty("--composer-viewport-top", `${Math.round(top)}px`);
-    composer.classList.add("viewport-anchored");
-  });
+  resizeComposerTextarea();
+  if (document.activeElement === $("temporaryText")) resizeTemporaryTextarea();
 }
 function syncComposerPlaceholder() {
   const textarea = $("messageText"),
@@ -6689,6 +8120,12 @@ function syncComposerPlaceholder() {
       !textarea.value &&
       document.activeElement !== textarea &&
       !shell.classList.contains("input-focused");
+  if (state.composerPromptEdit) {
+    textarea.placeholder = tr(
+      state.composerPromptEdit.kind === "interrupted" ? "editInterruptedPrompt" : "rerunPrompt",
+    );
+    return;
+  }
   textarea.placeholder = tr(
     queueOnly
       ? compact
@@ -6803,7 +8240,12 @@ function yieldToBrowser() {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 function resetThreadViewState(thread) {
+  backgroundAgents.reset(thread.id);
+  setAttachOptionsOpen(false);
+  closeFilePreview();
   closeCommandPicker();
+  state.composerPromptEdit = null;
+  renderComposerPromptEdit();
   expandedGoalThreadId = null;
   state.rolloutModel = null;
   state.rolloutEffort = null;
@@ -6826,6 +8268,7 @@ function resetThreadViewState(thread) {
   state.liveActivityOverlay = null;
   state.liveCompaction = null;
   state.pendingChanges = false;
+  state.historyRetryNeeded = false;
   state.repairRequired = false;
   state.threadStatistics = null;
   state.liveTurnUsage = null;
@@ -6851,11 +8294,17 @@ async function openThread(
     writeHash = true,
     replaceHash = false,
     reconnect = false,
+    reloadHistory = false,
   } = {},
 ) {
   const token = ++state.openToken,
     changedThread = state.current?.id !== thread.id,
-    messageView = quiet && preserveView && !changedThread ? captureMessageView() : null;
+    keepView = !changedThread && (preserveView || !quiet);
+  if (state.loadingHistory) setOlderLoading(false);
+  if (changedThread) {
+    readCandidate = null;
+    $("messageText").blur();
+  }
   if (!quiet) {
     closePanels();
     setThreadHeaderExpanded(false);
@@ -6863,17 +8312,25 @@ async function openThread(
     renderGoalPanel();
   }
   if (changedThread && state.current) {
+    state.pending = state.pending.filter((entry) => entry.status !== "applied");
+    for (const entry of state.pending) delete entry.preview;
+    cancelComposerPromptEdit();
     saveDraft(state.current.id, $("messageText").value, true);
     state.attachmentDrafts.set(state.current.id, state.composerAttachments);
     if (state.composerReference)
       state.referenceDrafts.set(state.current.id, state.composerReference);
   }
   state.current = thread;
+  syncSessionInstructions();
   scheduleActivityFallback();
+  scheduleAsyncQuestionRefresh();
   renderAsyncQuestion();
+  renderTurnError();
   if (changedThread) applyThreadWriterLock({ state: "checking", read_only: true, reason: null });
-  syncTemporaryForCurrent();
-  if (changedThread) resetThreadViewState(thread);
+  if (changedThread) {
+    syncTemporaryForCurrent();
+    resetThreadViewState(thread);
+  }
   if (changedThread && !thread.projectless_draft) {
     $("effortState").textContent = tr("selectModel");
     $("usageState").textContent = "";
@@ -6886,7 +8343,7 @@ async function openThread(
       if (state.current?.id === thread.id) refreshComposerStatus().catch(() => {});
     }, 1500);
   renderPending();
-  if (!quiet) {
+  if (!quiet && changedThread) {
     state.userScrolled = false;
     state.followMessageTail = true;
     document.activeElement?.blur();
@@ -6905,7 +8362,7 @@ async function openThread(
     knownTailEnd = validCached ? cached.page.end : changedThread ? null : state.historyEnd;
   if (!quiet || changedThread || reconnect)
     setMessageSyncPhase(validCached || !changedThread ? "reconnecting" : "loading");
-  if (!quiet) {
+  if (changedThread) {
     if (validCached) {
       root.replaceChildren($("outboxTray"));
       state.visibleMessages = cached.messages;
@@ -6944,15 +8401,12 @@ async function openThread(
           reason: error.message,
         });
     });
-  void command({ command: "pending_messages", thread_id: thread.id }, false)
-    .then((pending) => {
-      if (!sameThread() || pendingGeneration < pendingAppliedGeneration) return;
-      if (!Array.isArray(pending.messages)) return;
-      pendingAppliedGeneration = pendingGeneration;
-      state.pending = mergePendingResponse(pending.messages, true);
-      renderPending();
-    })
-    .catch(() => {});
+  if (pendingStream && (changedThread || !quiet || reconnect)) watchPending(thread.id);
+  if (!pendingStream || changedThread || !quiet || reconnect) {
+    void command({ command: "pending_messages", thread_id: thread.id }, false)
+      .then((pending) => applyPendingSnapshot(thread.id, pending, pendingGeneration))
+      .catch(() => {});
+  }
   const goalVersion = goalStateVersion;
   void command({ command: "thread_goal_get", thread_id: thread.id }, false)
     .then((goal) => {
@@ -6962,66 +8416,95 @@ async function openThread(
     })
     .catch(() => {});
   if (!quiet || changedThread || reconnect) void refreshAsyncQuestions(thread.id).catch(() => {});
+  if (!quiet || changedThread || reconnect) void refreshLastTurnError(thread.id).catch(() => {});
+  const requestedStep = state.inputRevision;
   const messagesRequest = fetchMessages(null, state.initialPageSize);
   let r;
   try {
     r = await messagesRequest;
+    if (token !== state.openToken) return;
+    requireMessagePage(r, { latest: true });
+    const messageView = keepView ? captureMessageView() : null;
+    if (reloadHistory) {
+      clearCurrentSessionMessageCaches(thread.id);
+      state.userScrolled = false;
+      state.followMessageTail = true;
+    }
+    const cachedTailDoesNotOverlap =
+      Number.isSafeInteger(knownTailEnd) &&
+      (knownTailEnd > r.page.end || knownTailEnd < r.page.start);
+    if (cachedTailDoesNotOverlap) {
+      state.visibleMessages = [];
+    }
+    renderRepairHint(r.repair_required);
+    renderThreadStatistics(mergeThreadStatistics(r.statistics));
+    r.messages = mergeHydratedTurnMessages(r.messages, thread.id);
+    state.leadingTurnUsers = Array.isArray(r.leading_turn_users) ? r.leading_turn_users : [];
+    state.pending = mergePendingResponse(
+      state.pending,
+      true,
+      visibleTimelineMessages(r.messages, state.leadingTurnUsers),
+    );
+    state.messageCache.set(thread.id, r);
+    state.current = { ...thread, ...r.thread };
+    syncSessionInstructions();
+    renderGoalPanel();
+    rememberSessionId(window.localStorage, state.current.id);
+    if (writeHash) updateSessionHash(state.current.id, replaceHash);
+    const preservedHasMore = state.hasMore,
+      olderMessages = state.visibleMessages.filter(
+        (message) => message.message_index < r.page.start,
+      ),
+      visibleResponse = {
+        ...r,
+        messages: [...olderMessages, ...r.messages],
+        page: { ...r.page, has_more: olderMessages.length ? preservedHasMore : r.page.has_more },
+      };
+    state.visibleMessages = visibleResponse.messages;
+    const activeTool = activeToolMessage(visibleResponse.messages);
+    const renderStarted = performance.now();
+    reconcileMessageNodes(root, {
+      ...visibleResponse,
+      messages: visibleTimelineMessages(visibleResponse.messages, state.leadingTurnUsers),
+    });
+    syncLongMessages();
+    applyMessagePageState(r);
+    if (olderMessages.length) {
+      state.historyStart = olderMessages[0].message_index;
+      state.before = state.historyStart;
+      state.hasMore = preservedHasMore;
+    }
+    renderPending();
+    restoreMessageView(messageView);
+    reportMessagesRendered(r, renderStarted);
+    if (r.read_revision && r.messages.length) {
+      const index = r.messages.at(-1).message_index;
+      if (readCandidate?.revision !== r.read_revision || readCandidate?.id !== thread.id || readCandidate.index !== index) {
+        readCandidate = { id: thread.id, revision: r.read_revision, index };
+        scheduleVisibleRead();
+      }
+    } else readCandidate = null;
+    state.pendingChanges = requestedStep !== state.inputRevision;
+    if (state.pendingChanges) scheduleEventRefresh(thread.id, true);
+    state.historyRetryNeeded = false;
+    state.lastMessageRefresh = Date.now();
+    setMessageSyncPhase(null);
+    showActivity();
+    if (!quiet) settleHorizontalPosition();
+    void refreshWorkspaceDiff(true).catch(() => {});
+    return true;
   } catch (error) {
-    if (token === state.openToken) setMessageSyncPhase(null);
-    throw error;
+    if (token !== state.openToken) return;
+    const repeatFailure = error?.transport && state.historyRetryNeeded;
+    state.historyRetryNeeded = Boolean(error?.transport);
+    if (state.historyRetryNeeded) {
+      state.pendingChanges = true;
+      scheduleActivityFallback();
+    }
+    setMessageSyncPhase(null);
+    showMessageLoadFailure(root, error, r?.messages);
+    if (!repeatFailure) notify(error?.message || String(error), true);
   }
-  if (token !== state.openToken) return;
-  requireMessagePage(r, { latest: true });
-  const cachedTailDoesNotOverlap =
-    Number.isSafeInteger(knownTailEnd) &&
-    (knownTailEnd > r.page.end || knownTailEnd < r.page.start);
-  if (cachedTailDoesNotOverlap) {
-    state.visibleMessages = [];
-  }
-  renderRepairHint(r.repair_required);
-  renderThreadStatistics(mergeThreadStatistics(r.statistics));
-  r.messages = mergeHydratedTurnMessages(r.messages, thread.id);
-  state.leadingTurnUsers = Array.isArray(r.leading_turn_users) ? r.leading_turn_users : [];
-  state.pending = mergePendingResponse(
-    state.pending,
-    true,
-    visibleTimelineMessages(r.messages, state.leadingTurnUsers),
-  );
-  state.messageCache.set(thread.id, r);
-  state.current = { ...thread, ...r.thread };
-  renderGoalPanel();
-  rememberSessionId(window.localStorage, state.current.id);
-  if (writeHash) updateSessionHash(state.current.id, replaceHash);
-  const preservedHasMore = state.hasMore,
-    olderMessages = state.visibleMessages.filter((message) => message.message_index < r.page.start),
-    visibleResponse = {
-      ...r,
-      messages: [...olderMessages, ...r.messages],
-      page: { ...r.page, has_more: olderMessages.length ? preservedHasMore : r.page.has_more },
-    };
-  state.visibleMessages = visibleResponse.messages;
-  const activeTool = activeToolMessage(visibleResponse.messages);
-  const renderStarted = performance.now();
-  reconcileMessageNodes(root, {
-    ...visibleResponse,
-    messages: visibleTimelineMessages(visibleResponse.messages, state.leadingTurnUsers),
-  });
-  syncLongMessages();
-  applyMessagePageState(r);
-  if (olderMessages.length) {
-    state.historyStart = olderMessages[0].message_index;
-    state.before = state.historyStart;
-    state.hasMore = preservedHasMore;
-  }
-  renderPending();
-  restoreMessageView(messageView);
-  reportMessagesRendered(r, renderStarted);
-  state.pendingChanges = false;
-  state.lastMessageRefresh = Date.now();
-  setMessageSyncPhase(null);
-  showActivity();
-  if (!quiet) settleHorizontalPosition();
-  void refreshWorkspaceDiff(true).catch(() => {});
 }
 async function refreshThread() {
   if (!state.current) return notify(tr("chooseSessionError"), true);
@@ -7051,34 +8534,48 @@ async function refreshCurrentSessionFromTools() {
   if (state.current.projectless_draft) return notify(tr("newChatReady"));
   const thread = { ...state.current };
   closePanels();
-  clearCurrentSessionMessageCaches(thread.id);
-  state.userScrolled = false;
-  state.followMessageTail = true;
-  clearMessageTimeline();
-  setMessageSyncPhase("reconnecting");
-  await openThread(thread, { quiet: true, writeHash: false, reconnect: true });
-  scrollMessagesToBottom("auto");
-  notify(tr("sessionRefreshed"));
+  if (await openThread(thread, { quiet: true, writeHash: false, reconnect: true, reloadHistory: true }))
+    notify(tr("sessionRefreshed"));
 }
+function setOlderLoading(loading) {
+  state.loadingHistory = loading;
+  const button = $("messages").querySelector(":scope > .older");
+  if (!button) return;
+  button.disabled = loading;
+  button.setAttribute("aria-busy", String(loading));
+  button.title = loading ? tr("loading") : tr("loadOlder", { count: state.before });
+  button.setAttribute("aria-label", button.title);
+  button.textContent = loading ? "" : "↑";
+}
+
+function maybeLoadOlder() {
+  if (!state.current || !state.hasMore || state.loadingHistory || state.followMessageTail) return;
+  const { top, client } = messageScrollMetrics();
+  if (top <= Math.min(240, client * 0.3)) run(loadOlder);
+}
+
 async function loadOlder() {
   if (!state.current || !state.hasMore || state.loadingHistory) return;
-  state.loadingHistory = true;
+  setOlderLoading(true);
   state.userScrolled = false;
   state.followMessageTail = false;
   const threadId = state.current.id,
     openToken = state.openToken,
     expectedEnd = state.historyStart ?? state.before,
-    root = $("messages"),
-    metrics = messageScrollMetrics(),
-    oldHeight = metrics.height,
-    oldTop = metrics.top;
+    root = $("messages");
   let r;
   try {
     r = await fetchMessages(state.before);
+  } catch (error) {
+    if (state.openToken === openToken) throw error;
+    return;
   } finally {
-    state.loadingHistory = false;
+    if (state.openToken === openToken) setOlderLoading(false);
   }
   if (state.current?.id !== threadId || state.openToken !== openToken) return;
+  if ((state.historyStart ?? state.before) !== expectedEnd) return;
+  // The user may have scrolled while this page was in flight.
+  const { height: oldHeight, top: oldTop } = messageScrollMetrics();
   if (
     !isValidMessagePage(r, { expectedEnd }) ||
     (state.historyTotal !== null && r.page.total < state.historyTotal)
@@ -7107,7 +8604,7 @@ async function loadOlder() {
   syncLongMessages();
   reportMessagesRendered(r, renderStarted);
   const newHeight = messageScrollMetrics().height;
-  setMessageScrollTop(oldTop + (newHeight - oldHeight));
+  setMessageScrollTop(Math.max(0, oldTop) + (newHeight - oldHeight));
 }
 function targetRequest(name, extra = {}) {
   if (!state.current) throw new Error(tr("chooseSessionError"));
@@ -7131,6 +8628,7 @@ function applyThreadWriterLock(lock) {
     reason: null,
   };
   state.threadWriterLock = normalized;
+  syncApprovalMode();
   const notice = $("writerLockNotice"),
     button = $("writerLockBtn"),
     stateName = normalized.state || "unavailable",
@@ -7169,12 +8667,11 @@ function applyThreadWriterLock(lock) {
     "archiveThreadBtn",
     "repairOrdinalsBtn",
     "modelPickerBtn",
-    "goalEditBtn",
-    "goalToggleBtn",
   ]) {
     const control = $(id);
     if (control) control.disabled = readOnly || draft;
   }
+  if (state.threadGoal) renderGoalPanel();
   syncVoiceCapability();
   syncSubmitAction();
   renderAsyncQuestion();
@@ -7184,19 +8681,18 @@ function setComposerSubmitting(active) {
   const shell = document.querySelector(".composer-shell");
   shell.classList.toggle("submitting", active);
   $("messageText").disabled = active;
-  $("messageText").readOnly = !currentThreadQueueable();
-  $("sendModeToggle").disabled = active || !currentThreadQueueable();
-  $("attachBtn").disabled = active || !currentThreadQueueable();
-  $("slashBtn").disabled = active || !currentThreadQueueable();
-  $("fileInput").disabled = active || !currentThreadQueueable();
+  $("messageText").readOnly = !state.composerPromptEdit && !currentThreadQueueable();
   syncVoiceCapability();
   syncSubmitAction();
 }
 function syncSubmitAction() {
   const shell = document.querySelector(".composer-shell"),
-    stopReady = shouldOfferStop({
-      activeTurnId: state.activeTurnId,
-    }),
+    editing = Boolean(state.composerPromptEdit),
+    stopReady =
+      !editing &&
+      shouldOfferStop({
+        activeTurnId: state.activeTurnId,
+      }),
     stop = $("stopBtn"),
     submit = $("submitBtn");
   shell.classList.toggle("stop-visible", stopReady);
@@ -7207,17 +8703,39 @@ function syncSubmitAction() {
   stop.tabIndex = stopReady ? 0 : -1;
   const writable = currentThreadWritable(),
     queueable = currentThreadQueueable();
-  $("messageText").readOnly = !queueable;
-  $("sendModeToggle").disabled = state.composerSubmitting || !queueable;
-  $("attachBtn").disabled = state.composerSubmitting || !queueable;
-  $("slashBtn").disabled = state.composerSubmitting || !queueable;
-  $("fileInput").disabled = state.composerSubmitting || !queueable;
+  $("messageText").readOnly = !editing && !queueable;
+  $("sendModeToggle").disabled = editing || state.composerSubmitting || !queueable;
+  $("attachBtn").disabled = editing || state.composerSubmitting || !queueable;
+  if (!$("attachOptions").hidden) {
+    if ($("attachBtn").disabled) setAttachOptionsOpen(false);
+    else $("attachDraftBtn").disabled = !$("messageText").value.trim() || Boolean(voiceSession);
+  }
+  $("slashBtn").disabled = editing || state.composerSubmitting || !queueable;
+  $("fileInput").disabled = editing || state.composerSubmitting || !queueable;
+  $("composerEditCancel").disabled = state.composerSubmitting;
   stop.disabled = state.interrupting || !writable;
   const uploading = Boolean(
     state.composerAttachments?.some((attachment) => attachment.type === "uploading"),
   );
-  submit.disabled = state.composerSubmitting || state.interrupting || !queueable || uploading;
-  submit.title = tr(
+  submit.disabled =
+    state.composerSubmitting ||
+    state.interrupting ||
+    (editing
+      ? !$("messageText").value.trim()
+      : !queueable ||
+        uploading ||
+        (typeof voiceSession !== "undefined" && voiceSession?.threadId === state.current?.id));
+  if (editing) {
+    submit.title = tr(
+      state.composerPromptEdit.kind === "interrupted" ? "editAndRun" : "rerunPromptSubmit",
+    );
+    submit.setAttribute("aria-label", submit.title);
+    syncComposerPlaceholder();
+    return;
+  }
+  const retry = !$("messageText").value.trim() &&
+    !state.composerAttachments.length && !state.composerReference && originalPromptRetry();
+  submit.title = tr($("sendMode").value === "draft" ? "saveDraftOnly" : retry ? "retryLastPrompt" :
     queueable && !writable && $("sendMode").value === "send"
       ? "queueWithoutLockAria"
       : "submitAria",
@@ -7230,7 +8748,7 @@ async function interruptCurrentRun({ confirm = true, requireActive = false } = {
   const interruptedTurnId = state.activeTurnId;
   if ((requireActive && !interruptedTurnId) || state.interrupting) return;
   const pendingCount = state.pending.filter(
-    (entry) => entry.thread_id === state.current?.id && entry.status !== "failed",
+    (entry) => entry.thread_id === state.current?.id && entry.action !== "draft" && entry.status !== "failed",
   ).length;
   if (
     confirm &&
@@ -7249,8 +8767,10 @@ async function interruptCurrentRun({ confirm = true, requireActive = false } = {
     // flight, a queued item remains safely withdrawable, and an accepted item
     // must stay visible until rollout reconciliation proves that it landed.
     await Promise.allSettled([refreshPending(), refreshActivity()]);
-    if (state.current?.id === threadId && !state.activeTurnId)
+    if (state.current?.id === threadId && !state.activeTurnId) {
       setThreadRunState(threadId, "cancelled");
+      await refreshEditableInterruptedTurn(threadId);
+    }
   } finally {
     state.interrupting = false;
     syncSubmitAction();
@@ -7316,24 +8836,37 @@ async function materializeProjectlessDraft(prompt) {
   void loadProjects().catch(() => {});
   return thread;
 }
+function originalPromptRetry() {
+  const turn = state.editableInterruptedTurn;
+  if (!turn?.can_retry_original || state.activeTurnId || state.interrupting ||
+      state.composerSubmitting || !currentThreadWritable()) return null;
+  if (state.pending.some((entry) => entry.thread_id === state.current?.id && entry.action !== "draft" && entry.status !== "failed"))
+    return null;
+  return turn;
+}
 async function write(name) {
   if (state.composerAttachments.some((attachment) => attachment.type === "uploading"))
     throw new Error(tr("fileUploadInProgress"));
+  const keepTask = state.keepTask !== false;
   const draft = $("messageText").value,
     text = draft.trim(),
     attachments = state.composerAttachments.map((attachment) => ({ ...attachment })),
     reference = state.composerReference ? { ...state.composerReference } : null,
     requestText = reference ? selectedContextPrompt(reference, text) : text;
+  if (voiceRecorder?.state === "recording") throw new Error(tr("stopRecording"));
   if (!text && !attachments.length) {
-    if (!reference) return continuePendingQueue();
+    if (name === "draft") throw new Error(tr("messageRequired"));
+    if (!reference) {
+      const retry = originalPromptRetry();
+      return retry ? submitComposerPromptEdit(retry) : continuePendingQueue();
+    }
     throw new Error(tr("messageRequired"));
   }
-  if (voiceRecorder?.state === "recording") throw new Error(tr("stopRecording"));
   if (!state.current) throw new Error(tr("chooseSessionError"));
   if (state.current.projectless_draft) {
     setComposerSubmitting(true);
     try {
-      await materializeProjectlessDraft(text || tr("pastedTextName"));
+      await materializeProjectlessDraft(name === "draft" ? null : text || tr("pastedTextName"));
     } catch (error) {
       setComposerSubmitting(false);
       throw error;
@@ -7341,10 +8874,40 @@ async function write(name) {
   }
   const threadId = state.current.id,
     submissionId = newSubmissionId();
+  if (name === "draft") {
+    setComposerSubmitting(true);
+    try {
+      const saved = await command({
+        command: "draft_save", thread_id: threadId, submission_id: submissionId,
+        text: requestText, attachments,
+      }, false);
+      saveDraft(threadId, "", true);
+      state.attachmentDrafts.delete(threadId);
+      state.referenceDrafts.delete(threadId);
+      if (state.current?.id !== threadId) return;
+      $("messageText").value = "";
+      closeCommandPicker();
+      resizeComposerTextarea();
+      state.composerAttachments = [];
+      renderComposerAttachments();
+      setComposerReference(null, false);
+      pendingAppliedGeneration = ++pendingSnapshotGeneration;
+      if (!state.pending.some((entry) => entry.id === saved.id))
+        state.pending.push({
+          id: saved.id, thread_id: threadId, text: pendingInputSummary(requestText, attachments),
+          action: "draft", status: "draft", source: "bridge_draft",
+        });
+      renderPending();
+      void refreshPending().catch(() => {});
+    } finally {
+      setComposerSubmitting(false);
+    }
+    return;
+  }
   let action = name === "steer" ? "steer" : "queue";
   const pendingText = pendingInputSummary(text, attachments);
   let acknowledged = false;
-  state.pending.push({
+  const localEntry = {
     id: submissionId,
     thread_id: threadId,
     text: pendingText,
@@ -7352,8 +8915,12 @@ async function write(name) {
     status: `${action}ing`,
     source: "web_optimistic",
     local_submission: true,
+    preview: true,
+    draft_text: draft,
+    attachments,
     after_message_index: state.lastMessageIndex ?? -1,
-  });
+  };
+  state.pending.push(localEntry);
   state.pendingInFlight.add(submissionId);
   renderPending();
   setComposerSubmitting(true);
@@ -7373,6 +8940,7 @@ async function write(name) {
     const submit = () =>
       command({
         command: name,
+        ...(name === "steer" && { keep_task: keepTask }),
         thread_id: threadId,
         text: requestText,
         attachments,
@@ -7386,35 +8954,61 @@ async function write(name) {
     resizeComposerTextarea();
     saveDraft(threadId, "", true);
     let outcome = await submit();
-    if (name === "steer" && outcome.error?.message?.startsWith("no_active_turn:")) {
+    let uncertainSteer = name === "steer" && outcome.error?.transport;
+    const hasReceipt = () => state.steerReceipts?.has(threadId + "/" + submissionId);
+    if (uncertainSteer && !hasReceipt()) outcome = await submit();
+    if (hasReceipt()) outcome = { value: { status: "applied" } };
+    if (!uncertainSteer && name === "steer" && outcome.error?.message?.startsWith("no_active_turn:")) {
       queueInsteadOfSteer();
       outcome = await submit();
     }
+    if (outcome.value?.status === "failed")
+      throw new Error(outcome.value.error || tr("notificationRunFailed"));
     if (outcome.error) {
       state.pendingInFlight.delete(submissionId);
-      const confirmed = await refreshPending({ preserveOptimistic: false })
-        .then(() =>
-          state.pending.some((entry) => entry.id === submissionId && entry.thread_id === threadId),
-        )
-        .catch(() => false);
-      if (!confirmed) throw outcome.error;
+      if (state.current?.id === threadId)
+        await refreshPending({ preserveOptimistic: false }).catch(() => {});
       const recovered = state.pending.find((entry) => entry.id === submissionId);
-      if (recovered) recovered.local_submission = true;
+      if (hasReceipt() || recovered?.status === "applied") {
+        outcome = { value: { status: "applied" } };
+      } else if (recovered && recovered.source !== "web_optimistic") {
+        outcome = { value: { status: recovered.status } };
+      } else if (outcome.error.transport) {
+        // An empty or unavailable snapshot is not proof of rejection.
+        // Keep the original ID, prompt and attachments for a safe retry.
+        const entry = recovered || localEntry;
+        entry.status = "unconfirmed";
+        entry.retry_request = {
+          command: name, ...(name === "steer" && { keep_task: keepTask }),
+          thread_id: threadId, text: requestText, attachments, submission_id: submissionId,
+        };
+        if (!recovered) state.pending.push(entry);
+        outcome = { value: { status: "unconfirmed" } };
+      } else {
+        throw outcome.error;
+      }
     }
     setComposerSubmitting(false);
     acknowledged = true;
     state.pendingInFlight.delete(submissionId);
     const accepted = state.pending.find((entry) => entry.id === submissionId);
-    if (accepted) {
-      accepted.status = outcome.value?.status === "queued" ? "queued" : "accepted";
+    if (accepted && accepted.status !== "applied") {
+      const status = outcome.value?.status;
+      if (status === "applied") Object.assign(accepted, { status, handoff: true });
+      else if (["failed", "queued", "queueing", "steering", "delivery_unconfirmed", "unconfirmed", "recovering"].includes(status))
+        accepted.status = status;
+      else if (outcome.value) accepted.status = "accepted";
       renderPending();
     }
-    state.composerAttachments = [];
     state.attachmentDrafts.delete(threadId);
-    renderComposerAttachments();
     state.referenceDrafts.delete(threadId);
-    if (state.current?.id === threadId) setComposerReference(null, false);
-    notify(name === "send" ? tr("messageQueued") : tr("guidanceSteered"));
+    if (state.current?.id === threadId) {
+      state.composerAttachments = [];
+      renderComposerAttachments();
+      setComposerReference(null, false);
+    }
+    if (["delivery_unconfirmed", "unconfirmed", "recovering"].includes(outcome.value?.status))
+      notify(tr("deliveryUnconfirmed"));
     try {
       if (state.current?.id === threadId) await openThread(state.current, { quiet: true });
       else await refreshPending();
@@ -7424,7 +9018,9 @@ async function write(name) {
     }
   } catch (error) {
     if (!acknowledged) {
-      if (!state.drafts.has(threadId)) saveDraft(threadId, draft, true);
+      state.pending = state.pending.filter((entry) => entry.id !== submissionId || entry.source !== "web_optimistic");
+      renderPending();
+      if (!state.drafts.get(threadId)) saveDraft(threadId, draft, true);
       if (state.current?.id === threadId && !$("messageText").value)
         $("messageText").value = state.drafts.get(threadId) || "";
       resizeComposerTextarea();
@@ -7453,6 +9049,24 @@ $("tasksDialog").onclick = (event) => {
   if (event.target === $("tasksDialog")) closeTasksDialog();
 };
 $("statusBtn").onclick = () => run(loadStatus);
+$("audioBackendSelect").onchange = () =>
+  run(async () => {
+    const select = $("audioBackendSelect");
+    select.disabled = true;
+    try {
+      const result = await command(
+        { command: "audio_backend_select", backend: select.value },
+        false,
+      );
+      state.managedServices = result.managed_services;
+      state.serverCapabilities = result.capabilities;
+      renderManagedServices();
+      syncVoiceCapability();
+    } catch (error) {
+      renderManagedServices();
+      throw error;
+    }
+  });
 $("settingsPanel").addEventListener("settings-page-change", (event) => {
   if (event.detail.page === "connection") renderTrafficMonitor();
   if (event.detail.page === "usage") {
@@ -7490,6 +9104,106 @@ $("copySessionIdBtn").onclick = () =>
     await navigator.clipboard.writeText(state.current.id);
     notify(tr("sessionIdCopied"));
   });
+let approvalKey = null, approvalVersion = 0;
+async function syncApprovalMode(mode = null, force = false) {
+  const panel = $("approvalPanel"), thread = state.current;
+  const id = $("tools").classList.contains("open") && !thread?.projectless_draft && thread?.id;
+  const writable = id && (demoMode || currentThreadWritable());
+  const key = id ? JSON.stringify([id, writable]) : null;
+  if (!force && !mode && key === approvalKey) return;
+  approvalKey = key;
+  const version = ++approvalVersion;
+  panel.hidden = !id;
+  if (!id) return;
+  const hint = $("approvalHint"), retry = $("approvalRetry"),
+    options = panel.querySelectorAll("[data-mode]");
+  retry.hidden = true;
+  for (const button of options) {
+    button.disabled = true;
+    if (!mode) button.setAttribute("aria-pressed", "false");
+  }
+  hint.setAttribute("aria-busy", String(writable));
+  hint.textContent = tr(writable ? "loading" : "approvalReadOnly");
+  if (!writable) return;
+  try {
+    const result = await command({command: "thread_approval_mode", thread_id: id, ...(mode && {mode})}, false);
+    if (version !== approvalVersion || state.current?.id !== id) return;
+    for (const button of options) {
+      const selected = result.mode === button.dataset.mode;
+      button.setAttribute("aria-pressed", String(selected));
+      button.disabled = selected;
+    }
+    hint.textContent = tr(result.mode === "full_access" ? "approvalFullHint" :
+      result.mode === "auto_review" ? "approvalAutoHint" : "approvalOther");
+  } catch (error) {
+    if (version !== approvalVersion) return;
+    hint.textContent = error.message;
+    retry.hidden = false;
+  } finally {
+    if (version === approvalVersion) hint.setAttribute("aria-busy", "false");
+  }
+}
+$("approvalRetry").onclick = () => syncApprovalMode(null, true);
+$("approvalPanel").onclick = (event) => {
+  const mode = event.target.closest("[data-mode]")?.dataset.mode;
+  if (!mode || (mode === "full_access" && !window.confirm(tr("approvalConfirm")))) return;
+  syncApprovalMode(mode);
+};
+let instructionListKey = null;
+let instructionRequest = null;
+async function syncSessionInstructions(force = false) {
+  syncApprovalMode();
+  const thread = state.current;
+  const key = $("tools").classList.contains("open") && thread?.id && !thread.projectless_draft && !demoMode
+    ? JSON.stringify([thread.id, thread.cwd]) : null;
+  if (!force && instructionListKey === key) return;
+  instructionListKey = key;
+  instructionRequest?.abort();
+  instructionRequest = null;
+  const row = $("sessionInstructions"), primary = $("sessionAgentsBtn"), more = $("sessionInstructionsMore"),
+    choices = $("sessionInstructionChoices");
+  row.hidden = !key;
+  more.open = false;
+  more.hidden = true;
+  choices.replaceChildren();
+  primary.onclick = null;
+  primary.disabled = true;
+  primary.removeAttribute("title");
+  if (!key) return;
+  const request = new AbortController();
+  instructionRequest = request;
+  primary.textContent = tr("loading");
+  primary.setAttribute("aria-busy", "true");
+  const open = (name) => {
+    more.open = false;
+    return openSessionFile(thread.id, name, { reference: { instruction_action: "open" } });
+  };
+  try {
+    const { files } = await requestFilePreview(thread.id, "", { instruction_action: "list" }, request.signal);
+    if (request.signal.aborted || state.current?.id !== thread.id) return;
+    primary.textContent = files[0] || tr("noSessionAgents");
+    if (files.length) {
+      primary.disabled = false;
+      primary.onclick = () => open(files[0]);
+    }
+    for (const name of files.slice(1)) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = name;
+      button.onclick = () => open(name);
+      choices.appendChild(button);
+    }
+    more.hidden = files.length < 2;
+  } catch (error) {
+    if (request.signal.aborted || state.current?.id !== thread.id) return;
+    primary.textContent = tr("retryInstructions");
+    primary.title = error.message;
+    primary.disabled = false;
+    primary.onclick = () => syncSessionInstructions(true);
+  } finally {
+    if (instructionRequest === request) primary.removeAttribute("aria-busy");
+  }
+}
 $("relocateThreadBtn").onclick = () =>
   run(async () => {
     if (["external", "released"].includes(state.threadWriterLock?.state))
@@ -7499,6 +9213,7 @@ $("relocateThreadBtn").onclick = () =>
     if (!cwd || cwd === state.current.cwd) return;
     const result = await command(targetRequest("thread_cwd_update", { cwd }), false);
     state.current = { ...state.current, cwd: result.cwd, project_path: null, git_branch: null };
+    syncSessionInstructions();
     await loadProjects({ restoreSession: false });
     await openThread(state.current, { quiet: true, preserveView: true });
     await revealSessionProject(state.current);
@@ -7517,7 +9232,28 @@ $("forkCancelBtn").onclick = closeForkDialog;
 $("forkDialog").onclick = (event) => {
   if (event.target === $("forkDialog")) closeForkDialog();
 };
-$("attachBtn").onclick = () => $("fileInput").click();
+function setAttachOptionsOpen(open) {
+  $("attachOptions").hidden = !open;
+  $("attachBtn").setAttribute("aria-expanded", String(open));
+  if (open) {
+    closeCommandPicker();
+    syncSubmitAction();
+  }
+}
+$("attachBtn").onclick = () => setAttachOptionsOpen($("attachOptions").hidden);
+$("chooseFileBtn").onclick = () => {
+  setAttachOptionsOpen(false);
+  $("fileInput").click();
+};
+$("attachDraftBtn").onclick = () => {
+  setAttachOptionsOpen(false);
+  const textarea = $("messageText");
+  if ($("attachBtn").disabled || !textarea.value.trim() || voiceSession) return;
+  if (!attachComposerText(textarea.value)) return;
+  textarea.value = "";
+  textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  textarea.focus({ preventScroll: true });
+};
 $("fileInput").onchange = (event) => {
   const files = [...event.target.files];
   event.target.value = "";
@@ -7534,10 +9270,38 @@ $("createDialog").onclick = (event) => {
   if (event.target === $("createDialog")) closeCreateDialog();
 };
 $("goalHideBtn").onclick = () => setGoalPanelCollapsed(true);
+$("asyncNoticeToggle").onclick = () => {
+  const threadId = state.current?.id;
+  expandedNoticeThread = expandedNoticeThread === threadId ? null : threadId;
+  renderAsyncNotice();
+};
+$("asyncNoticePrev").onclick = () => stepAsyncNotice(-1);
+$("asyncNoticeNext").onclick = () => stepAsyncNotice(1);
+$("asyncNoticeDismiss").onclick = () => run(async () => {
+  const { items, index, threadId } = noticePage();
+  const notice = items[index];
+  if (!notice || !threadId) return;
+  await command({ command: "async_question_dismiss", thread_id: threadId, item_id: notice.item_id }, false);
+  const neighbor = items[index + 1] || items[index - 1];
+  if (neighbor && noticeSelection.get(threadId) === notice.item_id)
+    noticeSelection.set(threadId, neighbor.item_id);
+  answeredAsyncQuestions.add(`${threadId}:${notice.item_id}`);
+  asyncQuestionStateVersion++;
+  renderAsyncNotice();
+});
 $("asyncQuestionHideBtn").onclick = () => {
   collapsedAsyncQuestionKey = questionPanelKey(state.current?.id, currentAsyncQuestion());
   renderAsyncQuestion();
 };
+$("asyncQuestionDismissBtn").onclick = () => run(dismissAsyncQuestion);
+$("turnErrorDismissBtn").onclick = () => {
+  const threadId = state.current?.id;
+  const entry = turnErrorsByThread.get(threadId);
+  if (!entry) return;
+  dismissedTurnErrors.set(threadId, `${entry.turnId}:${entry.message}:${entry.willRetry}`);
+  renderTurnError();
+};
+$("turnErrorStopBtn").onclick = () => $("stopBtn").click();
 $("asyncQuestionRestoreBtn").onclick = () => {
   collapsedAsyncQuestionKey = null;
   renderAsyncQuestion();
@@ -7553,27 +9317,50 @@ $("goalToggleBtn").onclick = () =>
   run(() => {
     const { nextStatus } = goalToggleState(state.threadGoal?.status);
     if (!nextStatus) return;
-    return setThreadGoal(
-      { status: nextStatus },
+    return updateThreadGoal(
+      { command: "thread_goal_set", status: nextStatus },
       nextStatus === "active" ? "goalResumed" : "goalPausedNotice",
     );
+  });
+$("goalDeleteBtn").onclick = () =>
+  run(() => {
+    if (state.threadGoal?.status !== "paused" || state.goalBusy || !currentThreadWritable()) return;
+    if (window.confirm(tr("deleteGoalConfirm")))
+      return updateThreadGoal({ command: "thread_goal_clear" }, "goalDeleted");
   });
 $("goalEditSaveBtn").onclick = () =>
   run(async () => {
     const objective = $("goalObjectiveInput").value.trim();
     if (!objective) throw new Error(tr("goalObjectiveRequired"));
-    await setThreadGoal({ objective }, "goalSaved");
+    await updateThreadGoal({ command: "thread_goal_set", objective }, "goalSaved");
     closeGoalEditDialog();
   });
-function toggleSendModeAndKeepFocus() {
-  const mode = $("sendMode").value,
-    nextMode = mode === "steer" ? "send" : "steer";
-  setSendMode(nextMode, false);
-  syncSubmitAction();
-  $("messageText").focus({ preventScroll: true });
+function toggleSendMode(open = $("deliveryMenu").hidden) {
+  $("deliveryMenu").hidden = !open;
+  $("sendModeToggle").setAttribute("aria-expanded", String(open));
 }
-$("sendModeToggle").onclick = toggleSendModeAndKeepFocus;
-$("submitBtn").onclick = () => run(() => write($("sendMode").value));
+$("sendModeToggle").onclick = () => toggleSendMode();
+$("deliveryMenu").onclick = (event) => {
+  const choice = event.target.closest("button")?.dataset.mode;
+  if (!choice) return;
+  if (choice === "steer" || choice === "keep") {
+    state.keepTask = choice === "keep";
+    try { localStorage.setItem("composer.keepTask", state.keepTask ? "on" : "off"); } catch {}
+  }
+  toggleSendMode(false);
+  setSendMode(choice === "keep" ? "steer" : choice, false);
+  syncSubmitAction();
+};
+document.addEventListener("pointerdown", (event) => {
+  if (!$("deliveryMenu").hidden && !event.target.closest("#deliveryMenu, #sendModeToggle"))
+    toggleSendMode(false);
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !$("deliveryMenu").hidden) toggleSendMode(false);
+});
+$("submitBtn").onclick = () =>
+  run(() => (state.composerPromptEdit ? submitComposerPromptEdit() : write($("sendMode").value)));
+$("composerEditCancel").onclick = () => cancelComposerPromptEdit();
 $("stopBtn").onclick = () => run(() => interruptCurrentRun({ requireActive: true }));
 $("interruptBtn").onclick = () => run(() => interruptCurrentRun());
 $("mobileInterruptBtn").onclick = () => $("interruptBtn").click();
@@ -7616,7 +9403,13 @@ $("renameThreadBtn").onclick = () =>
   });
 function clearArchivedCurrentThread(threadId) {
   if (state.current?.id !== threadId) return;
+  closeFilePreview();
   state.openToken += 1;
+  clearCurrentSessionMessageCaches(threadId);
+  clearTurnError(threadId);
+  forgetSessionId(window.localStorage, threadId);
+  if (sessionIdFromHash(window.location.hash) === threadId)
+    window.history.replaceState(null, "", window.location.pathname + window.location.search);
   state.current = null;
   state.threadWriterLock = null;
   applyThreadWriterLock(null);
@@ -7626,11 +9419,16 @@ function clearArchivedCurrentThread(threadId) {
   state.activeTool = null;
   state.activityPhase = null;
   state.liveCompaction = null;
-  state.messageCache.delete(threadId);
+  state.pending = state.pending.filter((entry) => entry.thread_id !== threadId);
+  state.pendingChanges = false;
+  state.threadStatistics = null;
+  state.repairRequired = false;
+  state.liveTurnUsage = null;
+  state.messageSyncPhase = null;
   $("threadTitle").textContent = tr("chooseSession");
   $("threadCompactMeta").textContent = "";
-  $("threadMeta").textContent = tr("archivedRemoved");
-  $("messages").innerHTML = `<div class="empty">${tr("loadingAnother")}</div>`;
+  $("threadMeta").textContent = "";
+  clearMessageTimeline();
   $("messageText").value = "";
   state.composerAttachments = [];
   state.attachmentDrafts.delete(threadId);
@@ -7640,7 +9438,16 @@ function clearArchivedCurrentThread(threadId) {
   renderComposerReference();
   resizeComposerTextarea();
   renderPending();
+  renderThreadStatistics();
+  renderRepairHint();
+  renderAsyncQuestion();
+  renderTurnError();
+  showActivity();
   closePanels();
+  if (matchMedia("(max-width:800px)").matches) {
+    $("sidebar").classList.add("open");
+    syncScrim();
+  }
 }
 async function archiveThread(thread, { confirm = false } = {}) {
   const threadId = thread?.id;
@@ -7653,7 +9460,7 @@ async function archiveThread(thread, { confirm = false } = {}) {
   try {
     await command({ command: "thread_archive", thread_id: threadId }, false);
     clearArchivedCurrentThread(threadId);
-    await loadProjects();
+    await loadProjects({ restoreSession: false });
     notify(tr("sessionArchived"));
   } finally {
     state.archiveBusy.delete(threadId);
@@ -7761,7 +9568,7 @@ async function loadCommandPickerSkills() {
 
 function renderCommandPicker() {
   const trigger = currentCommandPickerTrigger();
-  if (!trigger || !state.current || $("messageText").readOnly) {
+  if (!trigger || !state.current || $("messageText").readOnly || state.composerPromptEdit) {
     closeCommandPicker();
     return;
   }
@@ -7919,11 +9726,12 @@ $("slashBtn").onclick = () => {
   commandPickerExplicit = true;
   commandPickerSelected = 0;
   renderCommandPicker();
-  $("messageText").focus({ preventScroll: true });
 };
 $("messageText").oninput = () => {
-  saveDraft(state.current?.id, $("messageText").value);
+  if (!$("attachOptions").hidden) setAttachOptionsOpen(false);
+  if (!state.composerPromptEdit) saveDraft(state.current?.id, $("messageText").value);
   resizeComposerTextarea();
+  syncSubmitAction();
   commandPickerExplicit = false;
   commandPickerSelected = 0;
   renderCommandPicker();
@@ -7937,49 +9745,53 @@ $("messageText").onfocus = () => {
   syncSubmitAction();
   requestAnimationFrame(() => {
     resizeComposerTextarea();
-    syncFocusedComposerViewport();
   });
 };
 $("messageText").onblur = () =>
   requestAnimationFrame(() => {
     const shell = document.querySelector(".composer-shell");
     if (document.activeElement !== $("messageText")) shell.classList.remove("input-focused");
-    syncFocusedComposerViewport();
     syncSubmitAction();
   });
-function keepComposerTextFocus(event) {
-  const composer = event.currentTarget,
-    textarea = composer.querySelector("textarea"),
-    target = event.target;
-  if (
-    !textarea ||
-    textarea.disabled ||
-    target.closest("textarea, select, input:not([type='hidden']), #submitBtn, #temporarySendBtn")
-  )
-    return;
-  // Composer chrome and auxiliary buttons must not dismiss the mobile
-  // keyboard. Cancelling pointer focus still permits the button's click
-  // action, while keeping the editing selection anchored in the textarea.
-  event.preventDefault();
-  textarea.focus({ preventScroll: true });
+// Keep an existing editing selection during a toolbar tap. Only the editor
+// itself may request text focus when the keyboard is closed.
+for (const toolbar of document.querySelectorAll(".composer-toolbar")) {
+  toolbar.addEventListener("pointerdown", (event) => {
+    if (event.button === 0 && toolbar.parentElement.querySelector("textarea") === document.activeElement)
+      event.preventDefault();
+  });
 }
-document
-  .querySelectorAll(".composer-shell")
-  .forEach((composer) => composer.addEventListener("pointerdown", keepComposerTextFocus));
 function pasteComposerText(text) {
   if (!text) return;
+  if (state.composerPromptEdit) return insertComposerText(text);
   if (!shouldAttachPastedText(text)) return insertComposerText(text);
-  if (state.composerAttachments.length >= MAX_COMPOSER_ATTACHMENTS)
-    return notify(tr("attachmentLimit"), true);
-  if (new Blob([text]).size > MAX_PASTED_TEXT_BYTES) return notify(tr("pastedTextTooLarge"), true);
+  attachComposerText(text);
+}
+function attachComposerText(text) {
+  if (state.composerAttachments.length >= MAX_COMPOSER_ATTACHMENTS) {
+    notify(tr("attachmentLimit"), true);
+    return false;
+  }
+  if (new Blob([text]).size > MAX_PASTED_TEXT_BYTES) {
+    notify(tr("pastedTextTooLarge"), true);
+    return false;
+  }
   state.composerAttachments.push({ type: "pasted_text", id: crypto.randomUUID(), text });
   renderComposerAttachments();
+  return true;
 }
 $("messageText").addEventListener("paste", (event) => {
   const clipboard = event.clipboardData,
     files = pastedFiles(clipboard),
     plain = clipboard?.getData("text/plain") || "",
     rich = richClipboardParts(clipboard?.getData("text/html"), plain);
+  if (state.composerPromptEdit) {
+    if (files.length || rich.hasImages) {
+      event.preventDefault();
+      insertComposerText(rich.text || plain);
+    }
+    return;
+  }
   if (files.length || rich.hasImages) {
     event.preventDefault();
     pasteComposerText(rich.hasImages ? rich.text : "");
@@ -8023,6 +9835,11 @@ document.querySelector(".composer-shell").addEventListener("focusout", () =>
   }),
 );
 $("messageText").onkeydown = (e) => {
+  if (e.key === "Escape" && state.composerPromptEdit) {
+    e.preventDefault();
+    cancelComposerPromptEdit();
+    return;
+  }
   if (!e.isComposing && !$("composerCommandPicker").hidden) {
     if (e.key === "Escape") {
       e.preventDefault();
@@ -8077,6 +9894,7 @@ document.addEventListener("click", (event) => {
     event.target !== $("messageText")
   )
     closeCommandPicker();
+  if (!$("attachOptions").hidden && !event.target.closest(".attach-control")) setAttachOptionsOpen(false);
   if (event.target.closest("#repairHintBtn, #repairHintBubble")) return;
   $("repairHintBubble").hidden = true;
   $("repairHintBtn").setAttribute("aria-expanded", "false");
@@ -8150,6 +9968,7 @@ $("temporaryIdBtn").onclick = () =>
     notify(tr("temporaryIdCopied"));
   });
 $("temporaryCloseBtn").onclick = closePanels;
+$("temporaryCloseTextBtn").onclick = closePanels;
 $("temporarySendBtn").onclick = () => run(sendTemporaryMessage);
 $("temporaryText").onkeydown = (event) => {
   if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
@@ -8234,6 +10053,8 @@ $("selectionTemporaryBtn").onclick = () => {
   run(() => createTemporaryThread(sourceThreadId, selection.turnId, selection));
 };
 function syncScrim() {
+  scheduleVisibleRead();
+  syncSessionInstructions();
   $("scrim").classList.toggle(
     "show",
     $("tools").classList.contains("open") ||
@@ -8341,6 +10162,8 @@ window.addEventListener("pagehide", () => {
 const refreshAfterResume = () => {
   if (!state.current || document.visibilityState === "hidden") return;
   scheduleActivityFallback();
+  scheduleAsyncQuestionRefresh();
+  refreshAsyncQuestions(state.current.id).catch(() => {});
   schedulePendingFallback(true);
   if (state.tasksOpen) {
     refreshTaskOverviews(true).catch(() => {});
@@ -8355,6 +10178,7 @@ document.addEventListener("visibilitychange", refreshAfterResume);
 document.addEventListener("visibilitychange", () => {
   syncRunningToolDurationTimer();
   scheduleActivityFallback();
+  scheduleAsyncQuestionRefresh();
   schedulePendingFallback(true);
   if (document.hidden) {
     clearTimeout(tasksRefreshTimer);
@@ -8383,7 +10207,21 @@ const composer = document.querySelector(".composer"),
   temporaryComposer = document.querySelector(".temporary-composer"),
   mainPanel = document.querySelector("main"),
   threadHead = document.querySelector(".thread-head"),
+  syncQuestionBottom = () => {
+    const questionFocused = $("asyncQuestionForm").contains(document.activeElement),
+      viewport = window.visualViewport,
+      bottom = questionFocused && viewport
+        ? Math.max(0, window.innerHeight - viewport.offsetTop - viewport.height) + 12
+        : Math.max(0, window.innerHeight - composer.getBoundingClientRect().top) + 12;
+    document.documentElement.style.setProperty(
+      "--question-bottom",
+      `${Math.ceil(bottom)}px`,
+    );
+  },
   syncFrameInsets = () => {
+    if (composer.classList.contains("keyboard-fallback") || temporaryComposer.classList.contains("keyboard-fallback"))
+      scheduleComposerViewportSync();
+    syncQuestionBottom();
     mainPanel.style.setProperty(
       "--composer-height",
       `${Math.ceil(composer.getBoundingClientRect().height)}px`,
@@ -8398,6 +10236,124 @@ const composer = document.querySelector(".composer"),
     );
     scheduleMessageTailLock();
   };
+// Keep the mobile composer outside the document-scrolling session grid. On iOS,
+// a fixed child of that grid can retain a stale containing block after a long
+// thread, keyboard dismissal, or session switch.
+const mobileComposerMedia = matchMedia("(max-width: 800px)");
+const standaloneTouchApp = navigator.maxTouchPoints > 0 &&
+  (navigator.standalone === true || matchMedia("(display-mode: standalone)").matches);
+let composerKeyboardInset = 0, keyboardDock = null, composerViewportFrame = 0;
+let keyboardEarlyTimer, keyboardSettledTimer, editingViewportHeight = 0;
+// If Home Screen WebKit leaves the viewport at its pre-tap size, the keyboard
+// edge is unknowable. Keep the original editor in the upper visible area.
+let keyboardTouch = null, keyboardTouchTimer;
+function cancelKeyboardTouch() {
+  clearTimeout(keyboardTouchTimer);
+  keyboardTouch = null;
+}
+function armKeyboardTouch(event) {
+  if (event.pointerType !== "touch" || !standaloneTouchApp ||
+      !(navigator.standalone || /iPhone|iPad|iPod|Mac/.test(navigator.platform))) return;
+  const viewport = window.visualViewport;
+  const height = viewport ? viewport.height * viewport.scale : window.innerHeight;
+  const input = event.currentTarget;
+  if (keyboardTouch?.input === input && (keyboardTouch.ready || height < keyboardTouch.height - 64)) return;
+  cancelKeyboardTouch();
+  keyboardTouch = { input, height, width: window.innerWidth, ready: false };
+  keyboardTouchTimer = setTimeout(() => {
+    if (document.activeElement !== input) return cancelKeyboardTouch();
+    keyboardTouch.ready = true;
+    scheduleComposerViewportSync();
+  }, 450);
+}
+function focusedKeyboardDock() {
+  if (!mobileComposerMedia.matches && !standaloneTouchApp) return null;
+  if (document.activeElement === $("messageText")) return composer;
+  if (document.activeElement === $("temporaryText")) return temporaryComposer;
+  return null;
+}
+function syncComposerKeyboardInset() {
+  const dock = focusedKeyboardDock();
+  if (dock !== keyboardDock) {
+    if (keyboardDock) {
+      keyboardDock.style.removeProperty("--composer-keyboard-inset");
+      if (keyboardDock.classList.contains("keyboard-fallback")) {
+        keyboardDock.classList.remove("keyboard-fallback");
+        if (keyboardDock === temporaryComposer) resizeTemporaryTextarea();
+        else resizeComposerTextarea();
+      }
+    }
+    keyboardDock = dock;
+    composerKeyboardInset = 0;
+    editingViewportHeight = 0;
+  }
+  if (!dock) return;
+  const viewport = window.visualViewport;
+  const height = viewport?.height || window.innerHeight;
+  const scale = viewport?.scale || 1;
+  if (keyboardTouch && (keyboardTouch.width !== window.innerWidth ||
+      height * scale < keyboardTouch.height - 64)) {
+    // A real resize takes over, including a later dismissal with focus retained.
+    keyboardTouch.ready = false;
+    clearTimeout(keyboardTouchTimer);
+  }
+  const fallback = keyboardTouch?.ready === true && keyboardTouch.input === document.activeElement;
+  const changed = dock.classList.contains("keyboard-fallback") !== fallback;
+  if (changed) dock.classList.toggle("keyboard-fallback", fallback);
+  if (changed || editingViewportHeight !== height) {
+    editingViewportHeight = height;
+    resizeComposerAfterViewportChange();
+  }
+  const visibleTop = viewport
+    ? document.documentElement.getBoundingClientRect().top + viewport.pageTop
+    : 0;
+  let inset = 0;
+  if (fallback) {
+    const nativeInputTop = document.activeElement.getBoundingClientRect().top + composerKeyboardInset;
+    inset = Math.max(0, Math.round(nativeInputTop - visibleTop - Math.min(52, height * 0.08)));
+  } else if (viewport && (Math.abs(scale - 1) < 0.01 || keyboardTouch?.input === document.activeElement) && height > 0) {
+    const nativeBottom = dock.getBoundingClientRect().bottom + composerKeyboardInset;
+    inset = Math.max(0, Math.round(nativeBottom - visibleTop - height));
+  }
+  if (inset === composerKeyboardInset) return;
+  composerKeyboardInset = inset;
+  if (inset) dock.style.setProperty("--composer-keyboard-inset", `${inset}px`);
+  else dock.style.removeProperty("--composer-keyboard-inset");
+}
+function scheduleComposerViewportSync() {
+  if (composerViewportFrame) return;
+  composerViewportFrame = requestAnimationFrame(() => {
+    composerViewportFrame = 0;
+    syncComposerKeyboardInset();
+    syncQuestionBottom();
+  });
+}
+function settleComposerKeyboard() {
+  scheduleComposerViewportSync();
+  clearTimeout(keyboardEarlyTimer);
+  clearTimeout(keyboardSettledTimer);
+  if (!standaloneTouchApp || document.hidden || !focusedKeyboardDock()) return;
+  // Home Screen WebKit can publish final geometry after the last viewport event.
+  keyboardEarlyTimer = setTimeout(scheduleComposerViewportSync, 80);
+  keyboardSettledTimer = setTimeout(scheduleComposerViewportSync, 450);
+}
+function syncComposerPortal() {
+  if (mobileComposerMedia.matches) {
+    if (composer.parentElement !== document.body)
+      document.body.insertBefore(composer, document.body.firstChild);
+    composer.inert = mainPanel.inert;
+  } else {
+    if (composer.parentElement !== mainPanel) mainPanel.appendChild(composer);
+    composer.inert = false;
+  }
+  scheduleComposerViewportSync();
+  requestAnimationFrame(syncFrameInsets);
+}
+mobileComposerMedia.addEventListener("change", syncComposerPortal);
+new MutationObserver(() => {
+  if (mobileComposerMedia.matches) composer.inert = mainPanel.inert;
+}).observe(mainPanel, { attributes: true, attributeFilter: ["inert"] });
+syncComposerPortal();
 const frameResizeObserver = new ResizeObserver(syncFrameInsets);
 frameResizeObserver.observe(composer);
 frameResizeObserver.observe(threadHead);
@@ -8408,6 +10364,7 @@ window.addEventListener(
   "resize",
   () => {
     resizeComposerAfterViewportChange();
+    settleComposerKeyboard();
     syncLongMessages();
     scheduleMessageTailLock();
   },
@@ -8416,9 +10373,27 @@ window.addEventListener(
 window.visualViewport?.addEventListener("resize", resizeComposerAfterViewportChange, {
   passive: true,
 });
+window.visualViewport?.addEventListener("resize", settleComposerKeyboard, { passive: true });
+window.visualViewport?.addEventListener("scroll", scheduleComposerViewportSync, { passive: true });
+window.visualViewport?.addEventListener("scrollend", settleComposerKeyboard, { passive: true });
+for (const done of document.querySelectorAll(".composer-keyboard-done")) {
+  done.onclick = () => done.closest(".composer-shell").querySelector("textarea").blur();
+}
+for (const input of [$("messageText"), $("temporaryText")]) {
+  input.addEventListener("pointerdown", armKeyboardTouch, { passive: true });
+  input.addEventListener("focus", settleComposerKeyboard);
+  input.addEventListener("blur", () => {
+    if (keyboardTouch?.input === input) cancelKeyboardTouch();
+    settleComposerKeyboard();
+    scheduleMessageTailLock();
+  });
+  input.addEventListener("pointerup", settleComposerKeyboard);
+}
+window.addEventListener("pageshow", settleComposerKeyboard);
+document.addEventListener("visibilitychange", settleComposerKeyboard);
+$("asyncQuestionForm").addEventListener("focusin", syncQuestionBottom);
+$("asyncQuestionForm").addEventListener("focusout", () => requestAnimationFrame(syncQuestionBottom));
 window.visualViewport?.addEventListener("resize", scheduleMessageTailLock, { passive: true });
-window.visualViewport?.addEventListener("scroll", syncFocusedComposerViewport, { passive: true });
-window.addEventListener("scroll", syncFocusedComposerViewport, { passive: true });
 document.addEventListener("click", (event) => {
   if (
     !$("modelPicker").hidden &&
@@ -8426,14 +10401,36 @@ document.addEventListener("click", (event) => {
     !$("modelPickerBtn").contains(event.target)
   )
     $("modelPicker").hidden = true;
-  for (const menu of document.querySelectorAll(".outbox-menu[open], .turn-action-menu[open]")) {
+  for (const menu of document.querySelectorAll(".outbox-menu[open], .turn-action-menu[open], #sessionInstructionsMore[open]")) {
     if (!menu.contains(event.target)) menu.open = false;
   }
 });
 document.addEventListener("keydown", (event) => {
+  if (
+    imageViewer.root &&
+    !imageViewer.root.hidden &&
+    !event.altKey &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    ["ArrowLeft", "ArrowRight"].includes(event.key)
+  ) {
+    event.preventDefault();
+    showImageViewerItem(imageViewer.index + (event.key === "ArrowRight" ? 1 : -1));
+    return;
+  }
   if (event.key !== "Escape") return;
+  if (!$("attachOptions").hidden) {
+    setAttachOptionsOpen(false);
+    $("attachBtn").focus({ preventScroll: true });
+    return;
+  }
+  if ($("sessionInstructionsMore").open && $("filePreviewDialog").hidden) {
+    $("sessionInstructionsMore").open = false;
+    $("sessionInstructionsMore").querySelector("summary").focus();
+    return;
+  }
   if (imageViewer.root && !imageViewer.root.hidden) closeImageViewer();
-  else if (filePreview?.isOpen()) filePreview.close();
+  else if (activePreview) closeFilePreview();
   else if (!$("tasksDialog").hidden) closeTasksDialog();
   else if (!$("createDialog").hidden) closeCreateDialog();
   else if (!$("forkDialog").hidden) closeForkDialog();
@@ -8460,6 +10457,7 @@ const markUserMessageScroll = (direction) => {
   messageUserInteracting = true;
   messageInteractionDirection = direction;
   settleMessageInteraction();
+  if (direction === "up") maybeLoadOlder();
 };
 let messageTouchY = null;
 $("messages").addEventListener(
@@ -8535,6 +10533,7 @@ document.fonts?.ready.then(() => {
   scheduleMessageTailLock();
 });
 const handleMessageScroll = () => {
+  scheduleVisibleRead();
   if (state.userScrolled && messageUserInteracting) {
     messageScrollIntentVersion += 1;
     if (
@@ -8544,14 +10543,7 @@ const handleMessageScroll = () => {
       state.followMessageTail = true;
     settleMessageInteraction();
   }
-  if (
-    state.userScrolled &&
-    messageUserInteracting &&
-    messageScrollMetrics().top < 8 &&
-    !state.loadingHistory &&
-    state.hasMore
-  )
-    run(loadOlder);
+  if (state.userScrolled && messageInteractionDirection === "up") maybeLoadOlder();
   scheduleTurnNavigationUpdate();
 };
 $("messages").onscroll = handleMessageScroll;
@@ -8591,6 +10583,14 @@ document.querySelectorAll(".nav-toggle").forEach(
 $("scrim").onclick = closePanels;
 applyLanguage(localStorage.getItem(LANGUAGE_STORAGE_KEY) || "en", false);
 initSettingsPanel();
+const unifiedAgentUi = initUnifiedAgentUi({
+  command,
+  openSession: openSessionById,
+  run,
+  tr,
+  notify,
+  demoMode,
+});
 initPasskeySettings(demoMode);
 renderUsageWindows();
 renderWeeklyHistory();

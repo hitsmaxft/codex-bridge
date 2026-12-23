@@ -27,6 +27,8 @@ import {
 } from "../src/clipboard-images.js";
 import { demoCommandWithInstance } from "../src/demo-client.js";
 import { goalToggleState } from "../src/goal-state.js";
+import { imageViewerItemsForTrigger, toolImageGalleryItemKey } from "../src/image-viewer-list.js";
+import { imageNeedsVerticalScroll, scrollAfterScale } from "../src/image-viewer-geometry.js";
 import { goalPanelKey, questionPanelKey, snapshotIsCurrent } from "../src/floating-panel-state.js";
 import { asyncQuestionReplyMode } from "../src/async-question-state.js";
 import { commandPickerTrigger } from "../src/command-picker.js";
@@ -35,7 +37,17 @@ import { LARGE_PASTE_CHARS, shouldAttachPastedText } from "../src/large-paste.js
 import { orderedTurnChildren, turnUsageHost } from "../src/turn-stack.js";
 import { recentSidebarThreads } from "../src/project-state.js";
 import { createTrafficMonitor, monitoredJson } from "../src/traffic-monitor.js";
-import { createToolGroupClock, formatRunningToolDuration } from "../src/tool-duration.js";
+import { createToolGroupClock, formatRunningToolDuration, formatToolAge } from "../src/tool-duration.js";
+
+test("tool age uses the completion clock and skips missing timestamps", () => {
+  const now = 100_000_000;
+  for (const [minutes, en, zh] of [[0, "just now", "刚刚"], [1, "1 min ago", "1 分钟前"],
+    [59, "59 mins ago", "59 分钟前"], [60, "1 hr ago", "1 小时前"], [121, "2 hrs ago", "2 小时前"]]) {
+    assert.equal(formatToolAge(now - minutes * 60000, now, "en"), en);
+    assert.equal(formatToolAge(now - minutes * 60000, now, "zh"), zh);
+  }
+  assert.equal(formatToolAge(undefined, now, "en"), "");
+});
 
 test("running tool group duration keeps its start across refreshes and formats by language", async () => {
   const clock = createToolGroupClock(),
@@ -128,14 +140,62 @@ test("mobile clarification keeps the goal panel available above it", async () =>
   const stylesheet = await readFile(new URL("../src/styles.css", import.meta.url), "utf8");
   const mobilePanels = stylesheet.slice(
     stylesheet.indexOf("@media (max-width: 789px)"),
-    stylesheet.indexOf(".goal-head {"),
+    stylesheet.indexOf("\n.goal-head {"),
   );
-  assert.match(
-    mobilePanels,
-    /\.goal-float,\s*body:has\(\.goal-float:not\(\[hidden\]\)\) \.question-float/,
-  );
-  assert.match(mobilePanels, /max-height: min\(34dvh, calc\(50dvh - 95px\)\)/);
+  assert.match(mobilePanels, /body:has\(\.goal-float:not\(\[hidden\]\)\) \.async-stack/);
+  assert.match(mobilePanels, /--async-top:/);
   assert.doesNotMatch(mobilePanels, /display:\s*none/);
+  const mobileLayout = stylesheet.slice(stylesheet.indexOf("@media (max-width: 800px)"));
+  assert.match(mobileLayout, /#sidebar\s*\{[^}]*transform:\s*translateX\(-105%\)/);
+  assert.doesNotMatch(mobileLayout, /(?:^|\n)\s*aside\s*\{[^}]*translateX\(-105%\)/);
+  assert.match(stylesheet, /\.async-stack\s*\{[^}]*top:\s*var\(--async-top\)/);
+  assert.match(stylesheet, /\.async-stack\s*\{[^}]*max-height:[^}]*var\(--question-bottom/s);
+  const source = await readFile(mainScriptPath, "utf8");
+  assert.match(source, /--question-bottom/);
+  assert.match(source, /composer\.getBoundingClientRect\(\)\.top/);
+});
+
+test("editing an earlier prompt reloads the replaced history in the same session", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  assert.match(
+    source,
+    /command: edit\.kind === "interrupted" \? "interrupted_turn_retry" : "prompt_rerun"/,
+  );
+  assert.match(source, /showPromptRerunEditor\(\s*threadId,\s*m\.turn_id/);
+  assert.match(source, /startComposerPromptEdit\("rerun", threadId, turnId, initialText\)/);
+  assert.match(
+    source,
+    /if \(!state\.composerPromptEdit\) saveDraft\(state\.current\?\.id, \$\("messageText"\)\.value\)/,
+  );
+  const handler = source.slice(source.indexOf("async function submitComposerPromptEdit("), source.indexOf("function messageNode("));
+  for (const failStart of [false, true]) {
+    const current = { id: "original" };
+    const state = { current, messageCache: new Map(), composerPromptEdit: {
+      kind: "rerun", threadId: current.id, turnId: "previous",
+    }};
+    const input = { value: "replacement" }, calls = [];
+    const context = {
+      state, $: () => input, crypto: { randomUUID: () => "submission" },
+      setComposerSubmitting() {}, cancelComposerPromptEdit() {}, resizeComposerTextarea() {},
+      command: async (request) => {
+        assert.equal(request.thread_id, current.id);
+        assert.equal(request.turn_id, "previous");
+        assert.equal(request.text, input.value);
+        if (failStart) throw Error("retry_start_failed_after_revert: offline");
+        return { thread_id: current.id, turn_id: "replacement" };
+      },
+      clearCurrentSessionMessageCaches: (id) => calls.push(["clear", id]),
+      openThread: (thread) => calls.push(["open", thread.id]),
+      saveDraft: (id, text) => calls.push(["draft", id, text]),
+    };
+    const request = runInNewContext(handler + "\nsubmitComposerPromptEdit()", context);
+    if (failStart) await assert.rejects(request, /offline/);
+    else await request;
+    assert.deepEqual(calls, [
+      ...(failStart ? [["draft", current.id, "replacement"]] : []),
+      ["clear", current.id], ["open", current.id],
+    ]);
+  }
 });
 
 test("command output keeps terminal text, exit status, and parsed JSON distinct", () => {
@@ -227,6 +287,39 @@ test("large clipboard text becomes a pasted-text attachment", async () => {
   assert.match(source, /state\.composerAttachments\.push\(\{ type: "pasted_text"/);
 });
 
+test("converting a composer draft keeps its exact text and clears it only after attachment succeeds", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  const handler = source.slice(source.indexOf('$("attachDraftBtn").onclick'), source.indexOf('$("fileInput").onchange'));
+  const attach = source.slice(source.indexOf("function attachComposerText("), source.indexOf('$("messageText").addEventListener("paste"'));
+  const raw = "  小段文字\n\n  second paragraph  \n";
+  let inputs = 0, error;
+  const textarea = { value: raw, dispatchEvent: () => inputs++, focus() {} };
+  const button = {}, attachments = [{ type: "image" }];
+  const context = {
+    $: id => ({ attachDraftBtn: button, attachBtn: { disabled: false }, messageText: textarea })[id],
+    state: { composerAttachments: attachments }, voiceSession: null, crypto, Blob, Event,
+    MAX_COMPOSER_ATTACHMENTS: 2, MAX_PASTED_TEXT_BYTES: 64,
+    setAttachOptionsOpen() {}, renderComposerAttachments() {}, tr: key => key, notify: key => { error = key; },
+  };
+  runInNewContext(attach + handler, context);
+  button.onclick();
+  assert.equal(attachments[1].type, "pasted_text");
+  assert.equal(attachments[1].text, raw);
+  assert.equal(textarea.value, "");
+  assert.equal(inputs, 1);
+  textarea.value = raw;
+  button.onclick();
+  assert.equal(error, "attachmentLimit");
+  assert.equal(textarea.value, raw);
+  attachments.pop();
+  textarea.value = "文".repeat(22);
+  button.onclick();
+  assert.equal(error, "pastedTextTooLarge");
+  assert.equal(textarea.value, "文".repeat(22));
+  assert.equal(attachments.length, 1);
+  assert.equal(inputs, 1);
+});
+
 test("submitted pasted text appears only as an attachment in demo history", async () => {
   const command = await demoClient();
   const pasted = "x".repeat(LARGE_PASTE_CHARS);
@@ -266,13 +359,39 @@ test("async clarification replies render as question and answer content", async 
   assert.match(source, /answer\.textContent = reply\.answer \|\| ""/);
 });
 
+test("async clarification can be permanently dismissed independently of collapse", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  const html = await readFile(new URL("../index.html", import.meta.url), "utf8");
+  assert.match(html, /id="asyncQuestionDismissBtn"/);
+  assert.match(source, /command: "async_question_dismiss"/);
+  assert.match(source, /answeredAsyncQuestions\.add\(`\$\{threadId\}:\$\{question\.item_id\}`\)/);
+  assert.match(source, /collapsedAsyncQuestionKey = questionPanelKey/);
+});
+
+test("app-server retry errors remain visible without repainting duplicates", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  const html = await readFile(new URL("../index.html", import.meta.url), "utf8");
+  assert.match(html, /id="turnErrorBanner" role="alert"/);
+  assert.match(source, /method === "error" && threadId === state\.current\?\.id/);
+  assert.match(source, /previous\.message === message &&\s+previous\.willRetry === willRetry/);
+  assert.match(source, /if \(params\.turn\?\.error\)\s+setTurnError/);
+  assert.match(source, /command: "thread_last_error"/);
+  assert.match(source, /turnErrorStopBtn"\)\.onclick = \(\) => \$\("stopBtn"\)\.click\(\)/);
+});
+
 test("project changes refresh the sidebar through Bridge events", async () => {
   const source = await readFile(mainScriptPath, "utf8");
   assert.match(source, /event\?\.type === "bridge_projects_changed"/);
   assert.match(source, /scheduleProjectRefresh\(\)/);
   assert.match(source, /loadProjects\(\{ restoreSession: false \}\)/);
 });
-import { isLocalImagePath, localFilePath, localFileReference } from "../src/markdown.js";
+import {
+  inlineLinkParts,
+  isLocalImagePath,
+  localFilePath,
+  localFileReference,
+  relativeLocalFileReference,
+} from "../src/markdown.js";
 import { memoryCitationModel } from "../src/memory-citations.js";
 import {
   compactToolFilePath,
@@ -284,6 +403,7 @@ import {
   mergePendingSnapshot,
   pendingInputSummary,
   reconcilePendingMessages,
+  restorePendingDraft,
 } from "../src/pending-state.js";
 import { SessionMessageCache } from "../src/message-cache.js";
 import { runtimeArchitectureModel } from "../src/runtime-architecture.js";
@@ -347,12 +467,30 @@ import {
   messageBottomDistance,
   messageBottomScrollTop,
   messagePersistsWhenTurnCollapsed,
+  silentAssistantFinal,
   scrollTopForViewportAnchor,
   shouldFollowMessageTail,
   shouldResumeMessageTail,
   toolGroupIdentity,
   visibleTimelineMessages,
 } from "../src/viewport-state.js";
+
+
+test("empty final answers stay out of the visible turn", () => {
+  const blank = {
+    role: "assistant",
+    phase: "final_answer",
+    content: [{ kind: "text", text: " " }, { kind: "turn_usage" }],
+    tools: [],
+  };
+  assert.equal(silentAssistantFinal(blank), true);
+  assert.equal(
+    silentAssistantFinal({ ...blank, content: [{ kind: "text", text: "Ready" }] }),
+    false,
+  );
+  assert.equal(silentAssistantFinal({ ...blank, tools: [{ name: "exec_command" }] }), false);
+  assert.equal(silentAssistantFinal({ ...blank, running: true }), false);
+});
 
 test("latest turn prompts remain visible when its tool tail exceeds the first page", () => {
   const prompt = { message_index: 4, role: "user", turn_id: "turn-a" },
@@ -1044,7 +1182,7 @@ test("file diffs define distinct light and dark theme palettes", async () => {
   assert.match(stylesheet, /html\[data-theme="light"\]\s*\{[^}]*--diff-surface:\s*#fff/s);
   assert.match(stylesheet, /\.diff-line\.add\s*\{[^}]*var\(--diff-add-bg\)/s);
   assert.match(stylesheet, /\.diff-line\.delete\s*\{[^}]*var\(--diff-delete-bg\)/s);
-  assert.match(stylesheet, /\.composer-shell\s*\{[^}]*"input input input input"/s);
+  assert.match(stylesheet, /\.composer-shell\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\)/s);
 });
 
 test("session run snapshots preserve active, completed, and failed indicators", async () => {
@@ -1139,6 +1277,10 @@ test("mobile composer stays out of the message grid and catches its own pointer 
   const mobile = stylesheet.slice(stylesheet.indexOf("@media (max-width: 800px)"));
   assert.match(index, /interactive-widget=resizes-content/);
   assert.match(mobile, /\.composer\s*\{[^}]*position:\s*fixed;/s);
+  assert.match(source, /function syncComposerPortal\(\)/);
+  assert.match(source, /document\.body\.insertBefore\(composer, document\.body\.firstChild\)/);
+  assert.match(source, /composer\.inert = mainPanel\.inert/);
+  assert.match(stylesheet, /html\.history-fullscreen > body > \.composer\s*\{[^}]*display:\s*none;/s);
   assert.doesNotMatch(mobile, /#messages\s*\{[^}]*grid-row:\s*2;/s);
   assert.doesNotMatch(mobile, /\.composer\s*\{[^}]*grid-row:\s*2;/s);
   assert.doesNotMatch(source, /textarea\.blur\(\)/);
@@ -1146,9 +1288,9 @@ test("mobile composer stays out of the message grid and catches its own pointer 
   assert.doesNotMatch(mobile, /\.composer-shell[^\{]*\{[^}]*grid-template-areas:/s);
   assert.match(
     mobile,
-    /\.composer-shell\s*\{[^}]*grid-template-columns:\s*106px 72px minmax\(0, 1fr\) 64px;/s,
+    /\.composer-shell #stopBtn\s*\{[^}]*width:\s*clamp\(44px,[^;]*64px\);/s,
   );
-  assert.match(mobile, /\.composer-shell #submitBtn\s*\{[^}]*width:\s*64px;/s);
+  assert.match(mobile, /\.composer-shell #submitBtn\s*\{[^}]*width:\s*clamp\(44px,[^;]*64px\);/s);
   assert.match(mobile, /\.composer\s*\{[^}]*pointer-events:\s*auto;/s);
   assert.match(mobile, /\.composer-shell\s*\{[^}]*pointer-events:\s*auto;/s);
   assert.match(mobile, /\.composer-shell textarea,[\s\S]*?touch-action:\s*manipulation;/s);
@@ -1161,22 +1303,159 @@ test("mobile composer stays out of the message grid and catches its own pointer 
     /\.composer,[\s\S]*?\.composer-shell textarea\s*\{[^}]*transform:\s*none;[^}]*filter:\s*none;[^}]*perspective:\s*none;[^}]*will-change:\s*auto;/s,
   );
   assert.match(source, /function resizeComposerAfterViewportChange\(\)/);
-  assert.match(
-    source,
-    /document\.activeElement === \$\("messageText"\)\) syncFocusedComposerViewport\(\)/,
-  );
-  assert.match(mobile, /\.composer\.viewport-anchored\s*\{[^}]*position:\s*absolute;/s);
-  assert.match(source, /viewport\?\.pageTop \?\? window\.scrollY/);
+  assert.match(mobile, /\.composer\s*\{[^}]*position:\s*fixed;/s);
+  assert.doesNotMatch(source, /syncFocusedComposerViewport|composer-viewport-bottom/);
+  assert.doesNotMatch(mobile, /\.composer\.viewport-anchored/);
   assert.doesNotMatch(
     source,
     /visualViewport\?\.addEventListener\("resize", resizeComposerTextarea/,
   );
   assert.doesNotMatch(stylesheet, /\.outbox-tray\.compact \.outbox-item:not\(:last-child\)/);
   assert.match(stylesheet, /\.outbox-tray\.compact > \.outbox-item\s*\{/);
-  assert.match(stylesheet, /\.outbox-tray\.compact \.outbox-actions/);
+  assert.match(stylesheet, /\.outbox-tray\.compact \.outbox-steer-action\s*\{[^}]*grid-area: 1 \/ 1/);
   assert.match(source, /recordPerformance\("messages_receive"/);
   assert.match(source, /recordPerformance\("messages_render"/);
   assert.match(source, /recordPerformance\("messages_visible"/);
+});
+
+test("shrinking the editor keeps the composing line visible without moving the selection", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  const measure = { value: "", style: {}, get scrollHeight() {
+    return this.value.split("\n").length * 20 + 36;
+  } };
+  const editor = {
+    value: Array(26).fill("文本").join("\n"),
+    closest: () => null, selectionDirection: "none", scrollTop: 335, offsetWidth: 320, style: { height: "202px" },
+    get clientHeight() { return parseInt(this.style.height); },
+    parentElement: { querySelector: () => measure },
+  };
+  editor.selectionStart = editor.selectionEnd = editor.value.length;
+  const fit = runInNewContext(source.slice(source.indexOf("function fitComposerText("),
+    source.indexOf("function resizeComposerTextarea()")) + "\nfitComposerText", {
+    document: { activeElement: editor },
+    getComputedStyle: () => ({ lineHeight: "20px", paddingBottom: "18px", paddingTop: "18px" }),
+  });
+  fit(editor, 56, 127);
+  assert.ok(538 <= editor.scrollTop + editor.clientHeight);
+  assert.equal(editor.selectionEnd, editor.value.length);
+  editor.selectionStart = editor.selectionEnd = 8;
+  fit(editor, 56, 100);
+  assert.ok(editor.scrollTop <= 58 && editor.scrollTop + editor.clientHeight >= 78);
+  assert.equal(editor.selectionEnd, 8);
+});
+
+test("mobile composer follows the visible keyboard edge only while editing", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  const handlers = source.slice(source.indexOf("let composerKeyboardInset"), source.indexOf("function syncComposerPortal"));
+  const textarea = {}, temporaryText = {}, timers = new Map(), viewport = { height: 844, offsetTop: 0, scale: 1 };
+  let nativeDockBottom = 844, inset = 0, frame = null, documentTop = -600;
+  viewport.pageTop = 600;
+  const context = {
+    window: { visualViewport: viewport },
+    document: { activeElement: textarea, documentElement: { clientHeight: 844, getBoundingClientRect: () => ({ top: documentTop }) } },
+    mobileComposerMedia: { matches: true }, standaloneTouchApp: true,
+    resizeComposerAfterViewportChange() {},
+    $: (id) => id === "messageText" ? textarea : temporaryText,
+    setTimeout(fn, ms) { timers.set(ms, fn); return ms; },
+    clearTimeout(id) { timers.delete(id); },
+    composer: {
+      getBoundingClientRect: () => ({ bottom: nativeDockBottom - inset }),
+      style: {
+        setProperty(name, value) { assert.equal(name, "--composer-keyboard-inset"); inset = parseInt(value); },
+        removeProperty() { inset = 0; },
+      },
+    },
+    requestAnimationFrame(callback) { assert.equal(frame, null); frame = callback; return 1; },
+    syncQuestionBottom() {},
+  };
+  const classes = () => {
+    const set = new Set();
+    return { contains: name => set.has(name), remove: name => set.delete(name),
+      toggle: (name, on) => on ? set.add(name) : set.delete(name) };
+  };
+  context.navigator = { standalone: true };
+  context.window.innerWidth = 390;
+  context.composer.classList = classes();
+  textarea.getBoundingClientRect = () => ({ top: nativeDockBottom - inset - 132 });
+  let tempInset = 0;
+  context.temporaryComposer = {
+    classList: classes(),
+    getBoundingClientRect: () => ({ bottom: 844 - tempInset }),
+    style: {
+      setProperty(name, value) { tempInset = parseInt(value); },
+      removeProperty() { tempInset = 0; },
+    },
+  };
+  const [schedule, settle, touch] = runInNewContext(handlers + "\n[scheduleComposerViewportSync, settleComposerKeyboard, armKeyboardTouch]", context);
+  function check(expected) {
+    schedule();
+    schedule();
+    frame();
+    frame = null;
+    assert.equal(inset, expected);
+  }
+  check(0);
+  viewport.height = 500;
+  check(344);
+  check(344);
+  viewport.offsetTop = 80;
+  viewport.pageTop = 680;
+  check(264);
+  // WebKit can pan client rects as well. The physical keyboard stays put.
+  documentTop = -680;
+  nativeDockBottom = 764;
+  check(264);
+  documentTop = -600;
+  nativeDockBottom = 580; // Browser already lifted the dock.
+  check(0);
+  nativeDockBottom = 844;
+  viewport.scale = 1.5;
+  check(0);
+  viewport.scale = 1;
+  check(264);
+  context.document.activeElement = null; // Blur before the keyboard animation finishes.
+  check(0);
+  context.document.activeElement = textarea;
+  check(264);
+  viewport.height = 844; viewport.offsetTop = 0; viewport.pageTop = 600; // Keyboard dismissed with focus retained.
+  check(0);
+  viewport.height = 500;
+  context.document.documentElement.clientHeight = nativeDockBottom = 500;
+  check(0);
+  // The root already shrank but the fixed element did not. No second resize
+  // event accompanies the final keyboard geometry in this sequence.
+  nativeDockBottom = 844;
+  viewport.height = 844;
+  settle();
+  frame(); frame = null;
+  viewport.height = 490;
+  timers.get(450)();
+  frame(); frame = null;
+  assert.equal(inset, 354);
+  context.mobileComposerMedia.matches = false; // Installed app in landscape.
+  check(354);
+  context.document.activeElement = temporaryText;
+  check(0);
+  assert.equal(tempInset, 354);
+  context.document.activeElement = null;
+  settle();
+  frame(); frame = null;
+  assert.equal(tempInset, 0);
+  assert.equal(timers.size, 0);
+  context.document.activeElement = textarea;
+  context.standaloneTouchApp = false;
+  check(0);
+  context.standaloneTouchApp = true;
+  nativeDockBottom = viewport.height = 844;
+  touch({ pointerType: "touch", currentTarget: textarea });
+  timers.get(450)(); frame(); frame = null;
+  assert.equal(context.composer.classList.contains("keyboard-fallback"), true);
+  assert.equal(textarea.getBoundingClientRect().top, 52);
+  viewport.height = 490;
+  check(354);
+  assert.equal(context.composer.classList.contains("keyboard-fallback"), false);
+  viewport.height = 844;
+  check(0);
 });
 
 test("chat history header toggles a composer-free full-screen reading mode", async () => {
@@ -1340,6 +1619,97 @@ test("mobile session rows reveal a direct archive action with a right swipe", as
   );
 });
 
+test("archiving the open session clears its timeline and route before refreshing projects", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  const declaration = source.slice(
+    source.indexOf("function clearArchivedCurrentThread(threadId)"),
+    source.indexOf(
+      "async function archiveThread(thread",
+      source.indexOf("function clearArchivedCurrentThread(threadId)"),
+    ),
+  );
+  const storage = new Map([["codex-bridge.last-session.v1", "archived-thread"]]);
+  const elements = new Map();
+  let timelineCleared = false;
+  let sidebarOpened = false;
+  const state = {
+    current: { id: "archived-thread" },
+    openToken: 1,
+    pending: [],
+    attachmentDrafts: new Map(),
+    referenceDrafts: new Map(),
+  };
+  const window = {
+    localStorage: {
+      getItem: (key) => storage.get(key) ?? null,
+      removeItem: (key) => storage.delete(key),
+    },
+    location: { hash: "#session=archived-thread", pathname: "/", search: "" },
+    history: {
+      replaceState() {
+        window.location.hash = "";
+      },
+    },
+  };
+  const noOp = () => {};
+  const context = {
+    state,
+    window,
+    tr: () => "Choose a session",
+    matchMedia: () => ({ matches: true }),
+    $: (id) => {
+      if (!elements.has(id))
+        elements.set(id, {
+          value: "draft",
+          textContent: "",
+          classList: {
+            add: () => {
+              sidebarOpened = true;
+            },
+          },
+        });
+      return elements.get(id);
+    },
+    sessionIdFromHash: (hash) => new URLSearchParams(hash.slice(1)).get("session"),
+    closeFilePreview: noOp,
+    forgetSessionId: (localStorage, id) => {
+      if (localStorage.getItem("codex-bridge.last-session.v1") === id)
+        localStorage.removeItem("codex-bridge.last-session.v1");
+    },
+    clearCurrentSessionMessageCaches: noOp,
+    clearTurnError: noOp,
+    applyThreadWriterLock: noOp,
+    renderGoalPanel: noOp,
+    clearMessageTimeline: () => {
+      timelineCleared = true;
+    },
+    renderComposerAttachments: noOp,
+    renderComposerReference: noOp,
+    resizeComposerTextarea: noOp,
+    renderPending: () => {
+      assert.equal(timelineCleared, true);
+      assert.equal(state.current, null);
+    },
+    renderThreadStatistics: noOp,
+    renderRepairHint: noOp,
+    renderAsyncQuestion: noOp,
+    renderTurnError: noOp,
+    showActivity: noOp,
+    closePanels: noOp,
+    syncScrim: noOp,
+  };
+  runInNewContext(`${declaration}\nclearArchivedCurrentThread("archived-thread")`, context);
+  assert.equal(state.openToken, 2);
+  assert.equal(storage.size, 0);
+  assert.equal(window.location.hash, "");
+  assert.equal(elements.get("messageText").value, "");
+  assert.equal(sidebarOpened, true);
+  assert.match(
+    source.slice(source.indexOf("async function archiveThread(thread")),
+    /clearArchivedCurrentThread\(threadId\);\s*await loadProjects\(\{ restoreSession: false \}\)/,
+  );
+});
+
 test("composer accepts files and clipboard images while voice stays transcribed", async () => {
   const index = await readFile(indexPath, "utf8");
   const source = await readFile(mainScriptPath, "utf8");
@@ -1351,7 +1721,9 @@ test("composer accepts files and clipboard images while voice stays transcribed"
   assert.match(source, /submission_id: submissionId/);
   assert.match(source, /source: "web_optimistic"/);
   assert.match(source, /new MediaRecorder/);
-  assert.match(source, /async function pcmAudio\(blob\)/);
+  assert.match(source, /async function pcmAudio\(blob, tailSilence = true\)/);
+  assert.match(source, /session\.pendingAudio\.set\(utterance, \{ revision, combined \}\)/);
+  assert.match(source, /if \(session\.requestRunning\) return/);
   assert.match(source, /command: "audio_transcribe"/);
   assert.match(source, /insertTranscription\(result\.text \|\| ""\)/);
   assert.match(source, /state\.serverCapabilities = event\.capabilities/);
@@ -1437,6 +1809,116 @@ test("tool output images open in a zoomable viewer", async () => {
   assert.match(stylesheet, /\.tool-image-indicator svg\s*\{/);
 });
 
+test("long images scroll at width fit and retain the viewed point while zooming", () => {
+  assert.equal(imageNeedsVerticalScroll(1000, 4000, 400, 700), true);
+  assert.equal(imageNeedsVerticalScroll(1600, 900, 400, 700), false);
+  assert.equal(scrollAfterScale(1200, 350, 2), 2750);
+  assert.equal(scrollAfterScale(2750, 350, 0.5), 1200);
+  assert.equal(scrollAfterScale(0, 350, 0.25), 0);
+});
+
+test("image viewer starts at the selected gallery image and keeps the gallery order", () => {
+  const buttons = ["one.png", "two.png", "three.png"].map((src, index) => ({
+    dataset: { fullSource: src },
+    querySelector: () => ({ src: `thumb-${src}` }),
+    getAttribute: (name) =>
+      name === "aria-label" ? `Image ${index + 1}` : index === 1 ? "true" : "false",
+  }));
+  const gallery = { querySelectorAll: () => buttons };
+  const trigger = { closest: (selector) => selector === ".tool-image-preview-list" && gallery };
+  assert.deepEqual(imageViewerItemsForTrigger(trigger, "two.png", "current"), {
+    items: [
+      { source: "one.png", alt: "Image 1" },
+      { source: "two.png", alt: "Image 2" },
+      { source: "three.png", alt: "Image 3" },
+    ],
+    index: 1,
+  });
+  const deferred = () => Promise.resolve("full-four.png");
+  buttons.push({
+    dataset: {},
+    loadFullImage: deferred,
+    querySelector: () => null,
+    getAttribute: () => "Image 4",
+  });
+  const items = imageViewerItemsForTrigger(trigger, "two.png", "current").items;
+  assert.equal(items.length, 4);
+  assert.equal(items[3].source, null);
+  assert.equal(items[3].load, deferred);
+});
+
+test("gallery image identity survives tool progress and appended images", () => {
+  assert.equal(
+    toolImageGalleryItemKey({ call_id: "call-1", status: "running", bytes: 0 }),
+    toolImageGalleryItemKey({ call_id: "call-1", status: "completed", bytes: 2048 }),
+  );
+  assert.equal(
+    toolImageGalleryItemKey({ image_path: "/example/image.png" }),
+    "file:/example/image.png",
+  );
+  assert.notEqual(
+    toolImageGalleryItemKey({ call_id: "call-1" }),
+    toolImageGalleryItemKey({ call_id: "call-2" }),
+  );
+});
+
+test("approval modes are scoped to one session and exclude manual review", async () => {
+  const command = await demoClient();
+  const set = (thread_id, mode) => command({ command: "thread_approval_mode", thread_id, mode });
+  assert.equal(result(set("a")).mode, "auto_review");
+  assert.equal(result(set("a", "full_access")).mode, "full_access");
+  assert.equal(result(set("a")).mode, "full_access");
+  assert.equal(result(set("b")).mode, "auto_review");
+  assert.ok(set("a", "manual").error);
+  assert.equal(result(set("a", "auto_review")).mode, "auto_review");
+});
+
+test("switching delivery mode preserves editing focus without opening the keyboard", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  const textarea = { focus: () => assert.fail("toolbar requested the keyboard") };
+  const toggle = { dataset: {}, setAttribute() {} }, mode = { value: "steer" }, deliveryMenu = { hidden: true, children: [] };
+  const storage = new Map();
+  let pointerDown;
+  const toolbar = {
+    parentElement: { querySelector: () => textarea },
+    addEventListener(name, callback) { if (name === "pointerdown") pointerDown = callback; },
+  };
+  const context = {
+    document: { activeElement: null, querySelectorAll: () => [toolbar], addEventListener() {} },
+    state: {},
+    tr: key => key === "followUp" ? "Steer" : "Queue",
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    $: (id) => ({ sendMode: mode, sendModeToggle: toggle, deliveryMenu })[id],
+    syncSubmitAction() {},
+  };
+  runInNewContext(source.slice(source.indexOf("for (const toolbar of"), source.indexOf("function pasteComposerText")), context);
+  const setup = source.slice(source.indexOf("try { state.keepTask ="), source.indexOf("function usesDocumentMessageScroll"));
+  runInNewContext(setup, context);
+  context.setSendMode("steer", true);
+  assert.equal(toggle.textContent, "Steer!");
+  runInNewContext(source.slice(source.indexOf("function toggleSendMode("), source.indexOf('$("submitBtn").onclick =', source.indexOf("function toggleSendMode("))), context);
+  for (const editing of [false, true]) {
+    context.document.activeElement = editing ? textarea : null;
+    let prevented = false;
+    pointerDown({ button: 0, preventDefault() { prevented = true; } });
+    toggle.onclick();
+    assert.equal(deliveryMenu.hidden, false);
+    const choose = (mode) => deliveryMenu.onclick({target: {closest: () => ({dataset: {mode}})}});
+    choose(editing ? "steer" : "send");
+    assert.equal(deliveryMenu.hidden, true);
+    assert.equal(toggle.textContent, editing ? "Steer" : "Queue");
+    runInNewContext(setup, context);
+    assert.equal(context.state.keepTask, !editing);
+    if (editing) {
+      toggle.onclick();
+      choose("keep");
+      assert.equal(context.state.keepTask, true);
+    }
+    assert.equal(prevented, editing);
+    assert.equal(mode.value, editing ? "steer" : "send");
+  }
+});
+
 test("expanded folders preload summaries and composer focus stays inside its input shell", async () => {
   const command = await demoClient();
   const projects = result(command({ command: "projects", include_archived: false })).projects;
@@ -1457,15 +1939,13 @@ test("expanded folders preload summaries and composer focus stays inside its inp
   assert.match(source, /storedExpandedProjects\(window\.localStorage\)/);
   assert.match(source, /preloadExpandedProjectThreads\(\)/);
   assert.match(source, /Promise\.allSettled\(Array\.from\(\{ length: Math\.min\(3,/);
-  assert.match(source, /\$\("sendModeToggle"\)\.onclick = toggleSendModeAndKeepFocus/);
-  assert.match(source, /\$\("submitBtn"\)\.onclick = \(\) => run/);
+  assert.match(source, /\$\("sendModeToggle"\)\.onclick = \(\) => toggleSendMode/);
+  assert.match(source, /\$\("submitBtn"\)\.onclick = \(\) =>\s*run/);
   assert.match(source, /\$\("stopBtn"\)\.onclick = \(\) => run/);
   assert.doesNotMatch(source, /pointerAction/);
   assert.doesNotMatch(source, /composerShell\.addEventListener\(\s*"pointerdown"/);
-  assert.match(source, /\.querySelectorAll\("\.composer-shell"\)/);
-  assert.doesNotMatch(source, /\.querySelectorAll\("\.composer"\)/);
-  assert.match(source, /addEventListener\("pointerdown", keepComposerTextFocus\)/);
-  assert.match(source, /target\.closest\([\s\S]*?#submitBtn, #temporarySendBtn/);
+  assert.doesNotMatch(source, /keepComposerTextFocus/);
+  assert.match(source, /querySelectorAll\("\.composer-toolbar"\)/);
   assert.match(source, /p\.kind === "chats" \? tr\("chats"\) : p\.name/);
   assert.match(source, /option\.textContent = tr\("chatsWithoutProject"\)/);
   assert.match(source, /project_path: project\.kind === "chats" \? null : project\.path/);
@@ -1553,6 +2033,34 @@ test("local task file links resolve to workspace paths", () => {
   assert.equal(localFilePath("https://example.com/firmware.elf"), null);
 });
 
+test("Markdown links with a parenthesis in an angle-wrapped filename remain renderable", () => {
+  const token = "[ROM](</Users/example/data/Final Fantasy Tactics A2 (USA).nds>)";
+  assert.deepEqual(inlineLinkParts(token), {
+    image: false,
+    label: "ROM",
+    target: "</Users/example/data/Final Fantasy Tactics A2 (USA).nds>",
+  });
+  assert.equal(
+    localFilePath(inlineLinkParts(token).target),
+    "/Users/example/data/Final Fantasy Tactics A2 (USA).nds",
+  );
+  assert.equal(inlineLinkParts("[broken](<unclosed>)extra"), null);
+});
+
+test("relative Markdown files resolve inside the session and preview directories", () => {
+  const chatDirectory = "/Users/example/Documents/Codex/new-chat";
+  assert.equal(
+    relativeLocalFileReference("./example-操作说明.md", chatDirectory)?.path,
+    `${chatDirectory}/example-操作说明.md`,
+  );
+  assert.equal(
+    relativeLocalFileReference("证据索引.md", chatDirectory)?.path,
+    `${chatDirectory}/证据索引.md`,
+  );
+  assert.equal(relativeLocalFileReference("https://example.com/page", chatDirectory), null);
+  assert.equal(relativeLocalFileReference("#section", chatDirectory), null);
+});
+
 test("final answer image tags render one inspectable image control", async () => {
   assert.equal(isLocalImagePath("/Users/example/project/preview.png"), true);
   assert.equal(isLocalImagePath("/Users/example/project/Preview.JPEG#L2"), true);
@@ -1583,7 +2091,7 @@ test("local workspace files open in a typed preview before download", async () =
   assert.doesNotMatch(markdown, /link\.href = "#"/);
   assert.match(markdown, /link\.role = "button"/);
   assert.match(source, /import\("\.\/file-preview\.js"\)/);
-  assert.match(source, /controller\.open\(preview, position\)/);
+  assert.match(source, /controller\.open\(preview, position, \{/);
   assert.match(preview, /new EditorView/);
   assert.match(preview, /EditorState\.readOnly\.of\(true\)/);
   assert.match(preview, /EditorView\.scrollIntoView\(anchor/);
@@ -1592,6 +2100,11 @@ test("local workspace files open in a typed preview before download", async () =
   assert.match(preview, /current\.kind === "image"/);
   assert.match(preview, /frame\.setAttribute\("sandbox", ""\)/);
   assert.match(preview, /frame\.srcdoc = secureHtmlPreviewDocument/);
+  assert.ok(preview.includes('frame.setAttribute("sandbox", "allow-scripts")'));
+  assert.doesNotMatch(preview, /allow-same-origin|allow-top-navigation|allow-popups/);
+  assert.ok(preview.includes('window.confirm(translate("confirmPreviewJs"))'));
+  assert.ok(preview.includes('scripts = false;\n    current = preview;'));
+  assert.ok(preview.includes('if (current?.kind === "html") body.replaceChildren();'));
   assert.match(preview, /"script-src 'none'"/);
   assert.match(preview, /"connect-src 'none'"/);
   assert.match(html, /id="filePreviewDialog"/);
@@ -1599,19 +2112,56 @@ test("local workspace files open in a typed preview before download", async () =
   assert.match(stylesheet, /\.file-preview-html\s*\{/);
 });
 
+test("file previews acknowledge before loading and ignore cancelled requests", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  const implementation = source.slice(source.indexOf("let activePreview ="), source.indexOf('$("filePreviewClose").onclick'));
+  const nodes = new Map();
+  const $ = (id) => {
+    if (!nodes.has(id)) nodes.set(id, { hidden: true, dataset: {}, focus() {}, replaceChildren() {} });
+    return nodes.get(id);
+  };
+  const requests = [], opened = [];
+  const controller = { close() {}, open: (preview) => opened.push(preview.name) };
+  const { open, close } = runInNewContext(implementation + "\n({ open: openSessionFile, close: closeFilePreview })", {
+    $, state: { current: { id: "a" } }, AbortController,
+    document: { body: { classList: { add() {}, remove() {} } } },
+    filePreview: controller, getFilePreview: async () => controller, tr: (key) => key,
+    requestFilePreview: (id, path, ref, signal) =>
+      new Promise((resolve, reject) => requests.push({ resolve, reject, signal })),
+  });
+  const first = open("a", "AGENTS.md");
+  assert.equal($("filePreviewDialog").hidden, false);
+  assert.equal($("filePreviewStatus").dataset.loading, "true");
+  close();
+  assert.equal(requests[0].signal.aborted, true);
+  const second = open("a", "new.md");
+  requests[0].resolve({ name: "old" });
+  await first;
+  assert.deepEqual(opened, []);
+  requests[1].reject(new Error("timeout"));
+  await second;
+  assert.equal($("filePreviewStatusText").textContent, "timeout");
+  assert.equal($("filePreviewRetry").hidden, false);
+  const retry = $("filePreviewRetry").onclick();
+  requests[2].resolve({ name: "new.md" });
+  await retry;
+  assert.deepEqual(opened, ["new.md"]);
+  assert.equal($("filePreviewStatus").hidden, true);
+});
+
 test("interrupt requests carry the app-server turn observed by the UI", async () => {
   const source = await readFile(mainScriptPath, "utf8");
   assert.match(source, /const interruptedTurnId = state\.activeTurnId/);
   assert.match(source, /targetRequest\("interrupt", \{ turn_id: interruptedTurnId \}\)/);
   assert.match(source, /await Promise\.allSettled\(\[refreshPending\(\), refreshActivity\(\)\]\)/);
-  assert.match(source, /submit\.disabled = state\.composerSubmitting \|\| state\.interrupting/);
-  assert.match(source, /if \(!reference\) return continuePendingQueue\(\)/);
+  assert.match(source, /submit\.disabled =\s*state\.composerSubmitting \|\|\s*state\.interrupting/);
+  assert.match(source, /return retry \? submitComposerPromptEdit\(retry\) : continuePendingQueue\(\)/);
   assert.match(source, /command: "pending_message_start"/);
-  assert.match(source, /\$\("submitBtn"\)\.onclick = \(\) => run\(\(\) => write/);
+  assert.match(source, /state\.composerPromptEdit \? submitComposerPromptEdit\(\) : write/);
   assert.match(source, /\$\("stopBtn"\)\.onclick = \(\) =>/);
   const css = await readFile(new URL("../src/styles.css", import.meta.url), "utf8");
   assert.match(css, /\.composer-shell\.stop-visible #stopBtn/);
-  assert.match(css, /translateX\(calc\(var\(--submit-button-width\) \* -1\.5\)\)/);
+  assert.doesNotMatch(css, /translateX\(calc\(var\(--submit-button-width/);
 });
 
 test("message refresh preserves stable nodes and viewport anchors", async () => {
@@ -1655,7 +2205,7 @@ test("live tool progress follows the exact newest call instead of animating stal
   assert.doesNotMatch(source, /activeTools[\s\S]*?\.flatMap/);
   assert.match(
     source,
-    /messageTurnRunning = message\.message_index === activeTarget\?\.message_index/,
+    /messageTurnRunning = message === activeTarget/,
   );
   assert.match(
     source,
@@ -1941,6 +2491,7 @@ test("subagent activity opens its original conversation in the temporary panel",
     readFile(stylesheetPath, "utf8"),
     readFile(indexPath, "utf8"),
   ]);
+  assert.match(source, /if \(changedThread\) \{\s*syncTemporaryForCurrent\(\);/);
   assert.match(source, /function openSubagentConversation\(tool\)/);
   assert.match(source, /activityAgents\(tool, state\.current\)/);
   assert.match(
@@ -1950,6 +2501,8 @@ test("subagent activity opens its original conversation in the temporary panel",
   assert.match(source, /messageNode\(message, false, temporary\.id\)/);
   assert.match(source, /function prependSubagentMessages\(\)/);
   assert.match(source, /scheduleSubagentConversationRefresh/);
+  assert.match(html, /<details id="subagentPrompts"[^>]* hidden>/);
+  assert.match(source, /conversation\.parentPrompts = result\.parent_prompts/);
   assert.match(html, /id="temporaryComposer"/);
   assert.match(stylesheet, /\.temporary-chat\.read-only \.temporary-composer/);
 });
@@ -2067,9 +2620,32 @@ test("large-session deferred turns hydrate only after explicit expansion", async
   const source = await readFile(mainScriptPath, "utf8");
   assert.match(source, /fold\.onclick = \(\) => \{/);
   assert.match(source, /await hydrateTurn\(group\.turnId\)/);
-  assert.doesNotMatch(source, /new IntersectionObserver/);
   assert.doesNotMatch(source, /observeVisibleDeferredTurns/);
   assert.doesNotMatch(source, /scheduleVisibleTurnHydration/);
+});
+
+test("tool images load near viewport and gallery selects one tool at a time", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  const imageSection = source.slice(
+    source.indexOf("const queuedToolImagePreviews"),
+    source.indexOf("function appendPatchDiff"),
+  );
+  assert.match(imageSection, /activeToolImagePreviews < 2/);
+  assert.match(imageSection, /loadImageNearViewport\(container/);
+  assert.match(imageSection, /loadImageNearViewport\(gallery/);
+  assert.match(imageSection, /toolImagePreviews\(tool, threadId\)/);
+  assert.match(imageSection, /showThumbnail\(button, images\)/);
+  assert.match(imageSection, /thumbnail\.src = images\[0\]\.thumbnailUrl \|\| images\[0\]\.url/);
+  assert.match(imageSection, /frame\.hidden = true/);
+  assert.doesNotMatch(imageSection, /select\(selectedTool, false, false\)/);
+  assert.match(imageSection, /full \? images\[offset\]\.url : images\[offset\]\.thumbnailUrl/);
+  assert.match(imageSection, /root: thumbnails, rootMargin: "0px 120px"/);
+  assert.match(imageSection, /thumbnailObserver\.observe\(button\)/);
+  assert.match(imageSection, /existing\.updateTools\(tools\)/);
+  assert.match(imageSection, /reconcileChildren\(thumbnails, buttons\)/);
+  assert.match(imageSection, /open: true, selectedKey: key, offset/);
+  assert.match(source, /previous\?\.querySelector\("\.tool-image-preview-list"\)/);
+  assert.doesNotMatch(imageSection, /Promise\.allSettled\(tools\.map/);
 });
 
 test("goal starts as a single header line and expands only on request", async () => {
@@ -2082,6 +2658,8 @@ test("goal starts as a single header line and expands only on request", async ()
   const command = await demoClient();
   const initial = result(command({ command: "thread_goal_get", thread_id: "demo-thread-web-ui" }));
   assert.equal(initial.goal.status, "active");
+  const clear = () => command({ command: "thread_goal_clear", thread_id: "demo-thread-web-ui" });
+  assert.equal(clear().error.code, "goal_not_paused");
   const paused = result(
     command({ command: "thread_goal_set", thread_id: "demo-thread-web-ui", status: "paused" }),
   );
@@ -2094,6 +2672,9 @@ test("goal starts as a single header line and expands only on request", async ()
     }),
   );
   assert.equal(edited.goal.objective, "Updated from the floating panel");
+  assert.equal(result(clear()).goal, null);
+  assert.equal(result(command({ command: "thread_goal_get", thread_id: "demo-thread-web-ui" })).goal, null);
+  assert.equal(result(clear()).goal, null);
 
   const [html, source, stylesheet] = await Promise.all([
     readFile(indexPath, "utf8"),
@@ -2229,10 +2810,10 @@ test("accepted local input stays visible until its matching history message arri
     mergePendingSnapshot([{ ...remote, status: "steering" }], accepted, new Set())[0].status,
     "accepted",
   );
-  assert.deepEqual(mergePendingSnapshot([], accepted, new Set()), accepted);
+  assert.equal(mergePendingSnapshot([], accepted, new Set())[0].status, "unconfirmed");
   assert.equal(
     mergePendingSnapshot([], [{ ...accepted[0], status: "queued" }], new Set())[0].status,
-    "accepted",
+    "unconfirmed",
   );
   assert.deepEqual(
     reconcilePendingMessages(accepted, [
@@ -2441,11 +3022,28 @@ test("Tools refresh clears current message caches and follows the latest tail", 
   assert.match(refreshFlow, /state\.messageCache\.delete\(threadId\)/);
   assert.match(refreshFlow, /state\.hydratedTurns\.delete\(key\)/);
   assert.match(refreshFlow, /state\.visibleMessages = \[\]/);
-  assert.match(
-    refreshFlow,
-    /await openThread\(thread, \{ quiet: true, writeHash: false, reconnect: true \}\)/,
-  );
-  assert.match(refreshFlow, /scrollMessagesToBottom\("auto"\)/);
+  const toolAction = refreshFlow.slice(refreshFlow.indexOf("async function refreshCurrentSessionFromTools"));
+  assert.match(toolAction, /if \(await openThread\(thread, \{[^}]*reloadHistory: true/);
+  assert.doesNotMatch(toolAction, /clearMessageTimeline|clearCurrentSessionMessageCaches/);
+  const open = source.slice(source.indexOf("async function openThread("), source.indexOf("async function refreshThread()"));
+  assert.ok(open.indexOf("requireMessagePage(r") < open.indexOf("if (reloadHistory)"));
+  assert.match(open, /if \(reloadHistory\) \{\s*clearCurrentSessionMessageCaches\(thread.id\);[\s\S]*?state.followMessageTail = true/);
+});
+
+test("a failed message refresh leaves the mounted timeline and pending input intact", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  const report = source.slice(source.indexOf("function showMessageLoadFailure("), source.indexOf("function captureMessageElementPosition("));
+  const article = { open: true }, tray = { draft: "unsent" };
+  const root = {
+    children: [article, tray], scrollTop: 145,
+    querySelector(selector) {
+      assert.match(selector, /:not\(#outboxTray/);
+      return article;
+    },
+  };
+  runInNewContext(report + "\nshowMessageLoadFailure(root, new Error('request timed out after 30000 ms'))", { root });
+  assert.deepEqual(root.children, [article, tray]);
+  assert.equal(root.scrollTop, 145);
 });
 
 test("session return renders the latest batch before any older history", async () => {
@@ -2578,7 +3176,7 @@ test("completed turn actions offer copy and fork from the selected turn", async 
     source.indexOf("function layoutTurnGroup"),
     source.indexOf("function messageNode"),
   );
-  assert.match(layout, /if \(completed && finalNode && group\.turnId\)/);
+  assert.match(layout, /if \(completed && finalNode && group\.turnId && !silentAssistantFinal/);
   assert.match(layout, /copy\?\.remove\(\)/);
   assert.match(layout, /turnActionMenu\(text, state\.current\?\.id, group\.turnId\)/);
   assert.match(source, /add\("copyMessage"/);
@@ -2586,7 +3184,7 @@ test("completed turn actions offer copy and fork from the selected turn", async 
   assert.match(source, /command: "thread_fork_start", thread_id: threadId, last_turn_id: turnId/);
   assert.match(
     source,
-    /command: "thread_fork", thread_id: threadId, last_turn_id: turnId, worktree: false/,
+    /command: "thread_fork_start", thread_id: threadId, last_turn_id: turnId, worktree/,
   );
   assert.match(html, /id="forkCurrentBtn"/);
   assert.match(html, /id="forkWorktreeBtn"/);
@@ -2771,9 +3369,9 @@ test("queued messages expose withdraw and convert-to-steer actions", async () =>
   assert.match(source, /entry\.status === "failed" \|\|/);
   assert.match(source, /\["app_server_queue", "demo_wasm"\]\.includes\(entry\.source\)/);
   assert.match(source, /if \(!withdrawable\)/);
-  assert.match(source, /sentCannotWithdraw/);
+  assert.match(source, /signal.className = "delivery-signal"/);
   assert.match(stylesheet, /\.outbox-delete\s*\{[^}]*color:\s*var\(--text\)/s);
-  assert.match(translations, /sentCannotWithdraw:\s*"已交接 · 无法撤回"/);
+  assert.match(translations, /serverAccepted:/);
   const withdrawFlow = source.slice(
     source.indexOf("async function deletePending"),
     source.indexOf("async function convertPendingToSteer"),
@@ -2781,7 +3379,7 @@ test("queued messages expose withdraw and convert-to-steer actions", async () =>
   assert.match(withdrawFlow, /refreshPending\(\{ preserveOptimistic: false \}\)/);
   assert.match(
     source,
-    /function schedulePendingFallback\(reset = false\)[\s\S]*?state\.eventStreamConnected[\s\S]*?state\.pending\.some\(\(entry\) => entry\.thread_id === state\.current\?\.id\)/,
+    /function schedulePendingFallback\(reset = false\)[\s\S]*?state\.eventStreamConnected[\s\S]*?state\.pending\.some\(\(entry\) => entry\.thread_id === state\.current\?\.id && entry\.action !== "draft"\)/,
   );
   const convertFlow = source.slice(
     source.indexOf("async function convertPendingToSteer"),
@@ -2792,7 +3390,7 @@ test("queued messages expose withdraw and convert-to-steer actions", async () =>
   assert.doesNotMatch(acceptedFlow, /preserveOptimistic: false/);
 });
 
-test("a queued card renders its Convert to Steer control without aborting session refresh", async () => {
+test("a queued card renders Steering before Queue without aborting session refresh", async () => {
   const source = await readFile(mainScriptPath, "utf8");
   const pendingSource = source.slice(
     source.indexOf("function pendingNode(entry) {"),
@@ -2822,27 +3420,205 @@ test("a queued card renders its Convert to Steer control without aborting sessio
   };
   const entry = {
     id: "queued-1",
-    thread_id: "manta",
-    text: "queued prompt",
+    thread_id: "sample",
+    text: "queued prompt\n[Image attachment]",
     action: "queue",
     status: "queued",
     source: "app_server_queue",
   };
   const context = {
     document,
-    state: { current: { id: "manta" }, pending: [entry] },
+    state: { current: { id: "sample" }, pending: [entry] },
     markdownNode: () => document.createElement("span"),
     markdownOptions: () => ({}),
     currentThreadWritable: () => false,
     tr: (key) => key,
     run: () => {},
   };
+  const trayClasses = new Set(["compact"]);
+  context.$ = () => ({ classList: { remove: (name) => trayClasses.delete(name) } });
+  context.syncOutboxCompactLabel = () => {};
   runInNewContext(`${pendingSource}\npendingNode(${JSON.stringify(entry)})`, context);
+  const preview = created.find((node) => node.className === "outbox-preview message-body");
+  assert.equal(preview.tag, "button");
+  assert.equal(preview.textContent, entry.text);
+  preview.onclick({ detail: 1 });
+  assert.equal(trayClasses.has("compact"), false);
   const convert = created.find(
     (node) => node.tag === "button" && node.textContent === "convertToSteer",
   );
   assert.ok(convert);
+  assert.equal(convert.className, "outbox-steer-action");
   assert.notEqual(convert.disabled, true);
+  const meta = created.find((node) => node.className === "outbox-meta");
+  assert.deepEqual(
+    meta.children.filter((node) => node === convert || node.className === "outbox-mode").map((node) => node.textContent),
+    ["convertToSteer", "queue"],
+  );
+  assert.ok(
+    created.some((node) => node.tag === "button" && node.textContent === "dropQueuedMessage"),
+  );
+});
+
+test("queued Steering action uses the requested English and Chinese labels", async () => {
+  const translations = await readFile(new URL("../src/i18n.js", import.meta.url), "utf8");
+  assert.match(translations, /convertToSteer: "Steering"/);
+  assert.match(translations, /convertToSteer: "转为引导"/);
+});
+
+test("notice badge keeps the selected update across arrivals and temporary collapse", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  const nodes = new Map();
+  const $ = (id) => {
+    if (!nodes.has(id)) nodes.set(id, {
+      setAttribute(name, value) { this[name] = value; },
+      replaceChildren(node) { this.firstChild = node; },
+    });
+    return nodes.get(id);
+  };
+  const updates = [{ item_id: "b", text: "Second" }, { item_id: "a", text: "First" }];
+  const context = { $,
+    markdownOptions: (threadId) => ({ threadId }),
+    markdownNode: (source, options) => ({ source, options }),
+    state: { current: { id: "test" } }, answeredAsyncQuestions: new Set(),
+    asyncNoticesByThread: new Map([["test", updates]]), run: (fn) => fn(), command: async () => ({}) };
+  runInNewContext(
+    source.slice(source.indexOf("const noticeSelection"), source.indexOf("const answeredAsyncQuestions")) +
+    "\nlet asyncQuestionStateVersion = 0;\n" +
+    source.slice(source.indexOf('$("asyncNoticeToggle").onclick'), source.indexOf('$("asyncQuestionHideBtn").onclick')) +
+    "\nrenderAsyncNotice()", context);
+  assert.equal($("asyncNoticeCount").textContent, "2");
+  assert.equal($("asyncNoticeText").hidden, true);
+  $("asyncNoticeToggle").onclick();
+  $("asyncNoticeNext").onclick();
+  assert.equal($("asyncNoticeText").firstChild.source, "First");
+  const selected = $("asyncNoticeText").firstChild;
+  assert.equal(selected.options.threadId, "test");
+  $("asyncNoticeText").scrollTop = 42;
+  updates.unshift({ item_id: "c", text: "Third" });
+  runInNewContext("renderAsyncNotice()", context);
+  assert.equal($("asyncNoticePosition").textContent, "3/3");
+  assert.equal($("asyncNoticeText").firstChild, selected);
+  assert.equal($("asyncNoticeText").scrollTop, 42);
+  $("asyncNoticeToggle").onclick();
+  $("asyncNoticeToggle").onclick();
+  assert.equal($("asyncNoticeText").firstChild.source, "First");
+  assert.equal($("asyncNoticeText").firstChild, selected);
+  $("asyncNoticePrev").onclick();
+  await $("asyncNoticeDismiss").onclick();
+  assert.equal($("asyncNoticeCount").textContent, "2");
+  assert.equal($("asyncNoticeText").firstChild.source, "First");
+  updates[2].text = "**Revised**";
+  runInNewContext("renderAsyncNotice()", context);
+  assert.equal($("asyncNoticeText").firstChild.source, "**Revised**");
+  assert.equal($("asyncNoticeText").scrollTop, 0);
+  context.asyncNoticesByThread.set("other", [updates[2]]);
+  context.state.current = { id: "other" };
+  runInNewContext("renderAsyncNotice()", context);
+  $("asyncNoticeToggle").onclick();
+  assert.equal($("asyncNoticeText").firstChild.options.threadId, "other");
+});
+
+test("async clarification recovers when its live event was missed", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  const refreshSource = source.slice(
+    source.indexOf("async function refreshAsyncQuestions(threadId) {"),
+    source.indexOf("async function submitAsyncQuestion(event) {"),
+  );
+  let timer;
+  const state = { current: { id: "sample" }, activeTurnId: "turn-a" };
+  const questions = [{ item_id: "call-1", turn_id: "turn-a", questions: [{ title: "Font?" }] }];
+  const stored = new Map();
+  let renders = 0;
+  const context = {
+    state,
+    document: { hidden: false },
+    pinLayout: { show_priority: true },
+    renderProjects() {},
+    asyncQuestionsByThread: stored,
+    asyncNoticesByThread: new Map(),
+    asyncQuestionStateVersion: 0,
+    command: async () => ({ questions, notices: [{item_id: "update-1", text: "Progress"}] }),
+    snapshotIsCurrent: () => true,
+    renderAsyncQuestion: () => renders++,
+    setTimeout: (callback, delay) => {
+      timer = { callback, delay };
+      return 1;
+    },
+    clearTimeout: () => {},
+  };
+  runInNewContext(`${refreshSource}\nscheduleAsyncQuestionRefresh()`, context);
+  assert.equal(timer.delay, 20_000);
+  await timer.callback();
+  assert.equal(stored.get("sample")[0].item_id, "call-1");
+  assert.equal(context.asyncNoticesByThread.get("sample")[0].text, "Progress");
+  assert.equal(renders, 1);
+  assert.match(
+    source,
+    /if \(result\?\.changed\) \{[\s\S]*?refreshAsyncQuestions\(state\.current\.id\)/,
+  );
+  assert.match(
+    source,
+    /if \(state\.eventStreamConnected && state\.current\?\.id\)\s*\{\s*refreshAsyncQuestions/,
+  );
+});
+
+test("discarding one queued message leaves the composer and other queued messages intact", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  const dropSource = source.slice(
+    source.indexOf("async function dropPending(entry, button) {"),
+    source.indexOf("async function convertPendingToSteer(entry, button) {"),
+  );
+  const entry = { id: "first", thread_id: "sample", action: "queue", status: "queued" };
+  const other = { id: "second", thread_id: "sample", action: "queue", status: "queued" };
+  const requests = [];
+  const state = { current: { id: "sample" }, pending: [entry, other] };
+  const context = {
+    state,
+    command: async (request) => {
+      requests.push(request);
+      return { deleted: true, discarded: true };
+    },
+    renderPending: () => {},
+    notify: () => {},
+    tr: (key) => key,
+  };
+  await runInNewContext(
+    `${dropSource}\ndropPending(${JSON.stringify(entry)}, { disabled: false, isConnected: true })`,
+    context,
+  );
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].command, "pending_message_delete");
+  assert.equal(requests[0].id, "first");
+  assert.equal(requests[0].discard, true);
+  assert.deepEqual(
+    state.pending.map((item) => item.id),
+    ["second"],
+  );
+  state.pending = [{ ...entry, status: "unconfirmed" }, other];
+  await runInNewContext(dropSource + "\ndropPending(state.pending[0], {})", context);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(state.pending.map((item) => item.id), ["second"]);
+  assert.doesNotMatch(dropSource, /restorePendingDraft|saveDraft|composerAttachments/);
+});
+
+test("a merge receipt retires only the replaced local cards before refreshing", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  const handler = source.slice(source.indexOf("async function mergePendingMessages("), source.indexOf("function olderButton()"));
+  const entry = { thread_id: "thread", id: "a" };
+  const state = { current: { id: "thread" }, pending: [
+    entry, { ...entry, id: "b" }, { ...entry, id: "new" },
+  ] };
+  const context = {
+    state, entry, pendingSnapshotGeneration: 6, pendingAppliedGeneration: 4,
+    command: async () => ({ removed_ids: ["a", "b"], merged_count: 2 }),
+    refreshPending: async () => {
+      assert.equal(context.pendingAppliedGeneration, 7);
+      assert.deepEqual(Array.from(state.pending, (item) => item.id), ["new"]);
+    },
+    notify() {}, renderPending() {}, tr: (key) => key,
+  };
+  await runInNewContext(handler + "\nmergePendingMessages(entry, {})", context);
 });
 
 test("Queue to Steer rechecks the server writer before withdrawing the queued message", async () => {
@@ -2853,13 +3629,13 @@ test("Queue to Steer rechecks the server writer before withdrawing the queued me
   );
   const entry = {
     id: "queued-1",
-    thread_id: "manta",
-    text: "queued prompt",
+    thread_id: "sample",
+    text: "queued prompt\n[Image attachment]",
     action: "queue",
     status: "queued",
   };
   const state = {
-    current: { id: "manta" },
+    current: { id: "sample" },
     threadWriterLock: { state: "checking" },
     pending: [entry],
     pendingInFlight: new Set(),
@@ -2867,14 +3643,20 @@ test("Queue to Steer rechecks the server writer before withdrawing the queued me
   };
   const button = { disabled: false, isConnected: true };
   const calls = [];
+  const image = { type: "image", url: "data:image/png;base64,AAAA" };
+  let steerRequest = null;
   const notices = [];
   const context = {
     state,
     command: async (request) => {
       calls.push(request.command);
       if (request.command === "thread_watch") return { writer_lock: { state: "owned" } };
-      if (request.command === "pending_message_delete") return { text: entry.text };
-      if (request.command === "steer") return { status: "steered" };
+      if (request.command === "pending_message_delete")
+        return { text: "queued prompt", attachments: [image] };
+      if (request.command === "steer") {
+        steerRequest = request;
+        return { status: "steered" };
+      }
       throw new Error(`unexpected command: ${request.command}`);
     },
     applyThreadWriterLock: (lock) => (state.threadWriterLock = lock),
@@ -2883,6 +3665,7 @@ test("Queue to Steer rechecks the server writer before withdrawing the queued me
     },
     refreshActivity: async () => ({ activity: { active_turn_id: "active-turn" } }),
     newSubmissionId: () => "converted-steer-1",
+    pendingInputSummary,
     renderPending: () => {},
     notify: (message) => notices.push(message),
     openThread: async () => {},
@@ -2901,6 +3684,9 @@ test("Queue to Steer rechecks the server writer before withdrawing the queued me
     false,
   );
   assert.equal(state.pending[0].action, "steer");
+  assert.deepEqual(steerRequest.attachments, [image]);
+  assert.equal(steerRequest.text, "queued prompt");
+  assert.equal(state.pending[0].text, "queued prompt\n[Image attachment]");
   assert.equal(button.disabled, false);
   assert.deepEqual(notices, ["queueConverted"]);
 
@@ -2924,6 +3710,66 @@ test("Queue to Steer rechecks the server writer before withdrawing the queued me
   assert.deepEqual(calls, ["thread_watch"]);
   assert.equal(button.disabled, false);
   assert.equal(state.pending[0].id, entry.id);
+});
+
+test("failed Queue to Steer restores the image and prompt to the composer", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  const convertSource = source.slice(
+    source.indexOf("async function convertPendingToSteer(entry, button) {"),
+    source.indexOf("async function mergePendingMessages(entry, button) {"),
+  );
+  const image = { type: "image", url: "data:image/png;base64,AAAA" };
+  const entry = {
+    id: "queued-image",
+    thread_id: "sample",
+    text: "queued prompt\n[Image attachment]",
+    action: "queue",
+    status: "queued",
+  };
+  const textarea = { value: "new draft" };
+  const state = {
+    current: { id: "sample" },
+    pending: [entry],
+    pendingInFlight: new Set(),
+    drafts: new Map(),
+    attachmentDrafts: new Map(),
+    composerAttachments: [],
+    lastMessageIndex: 8,
+  };
+  const context = {
+    state,
+    command: async (request) => {
+      if (request.command === "thread_watch") return { writer_lock: { state: "owned" } };
+      if (request.command === "pending_message_delete")
+        return { text: "queued prompt", attachments: [image] };
+      if (request.command === "steer") throw new Error("turn ended");
+      throw new Error(`unexpected command: ${request.command}`);
+    },
+    applyThreadWriterLock: () => {},
+    requireCurrentThreadWriter: () => {},
+    refreshActivity: async () => ({ activity: { active_turn_id: "turn-1" } }),
+    newSubmissionId: () => "steer-image",
+    pendingInputSummary,
+    restorePendingDraft,
+    renderPending: () => {},
+    refreshPending: async () => {},
+    renderComposerAttachments: () => {},
+    resizeComposerTextarea: () => {},
+    setSendMode: () => {},
+    saveDraft: (id, value) => state.drafts.set(id, value),
+    $: () => textarea,
+    tr: (key) => key,
+  };
+  await assert.rejects(
+    runInNewContext(
+      `${convertSource}\nconvertPendingToSteer(${JSON.stringify(entry)}, { disabled: false, isConnected: true })`,
+      context,
+    ),
+    /turn ended/,
+  );
+  assert.equal(textarea.value, "new draft\n\nqueued prompt");
+  assert.deepEqual(state.composerAttachments, [image]);
+  assert.equal(state.pending.length, 0);
 });
 
 test("queued text messages expose an ordered merge action", async () => {
@@ -3052,27 +3898,82 @@ test("failed Temp creation leaves the main composer untouched", async () => {
     source.indexOf("async function sendTemporaryMessage() {"),
   );
   const message = { value: "Retry in the main conversation" };
+  const temporaryText = { value: "" };
+  let panelOpened = false;
   const context = {
     state: {
-      current: { id: "manta" },
+      current: { id: "sample" },
       temporaryCreating: false,
       temporaryThreads: new Map(),
       activeTemporaryBySource: new Map(),
     },
-    $: (id) => ({ messageText: message })[id],
+    $: (id) => ({ messageText: message, temporaryText })[id] || { hidden: true },
     notify: () => {},
     tr: (value) => value,
+    renderTemporaryMessages: () => {},
+    openTemporaryPanel: () => {
+      panelOpened = true;
+    },
     command: async () => {
       throw new Error("fork failed");
     },
   };
   await assert.rejects(
-    runInNewContext(`${createSource}\ncreateTemporaryThread("manta", "turn-1")`, context),
+    runInNewContext(`${createSource}\ncreateTemporaryThread("sample", "turn-1")`, context),
     /fork failed/,
   );
   assert.equal(message.value, "Retry in the main conversation");
+  assert.equal(panelOpened, true);
   assert.equal(context.state.temporaryCreating, false);
-  assert.equal(context.state.temporaryThreads.size, 0);
+  assert.equal(context.state.temporaryThreads.size, 1);
+  assert.equal(context.state.temporaryThread.error, "fork failed");
+  context.command = async () => ({ thread: { id: "temp-retry" } });
+  await runInNewContext(`${createSource}\ncreateTemporaryThread("sample", "turn-1")`, context);
+  assert.equal(context.state.temporaryThreads.size, 1);
+  assert.equal(context.state.temporaryThread.id, "temp-retry");
+  assert.equal(context.state.temporaryThread.error, null);
+});
+
+test("Temp opens a creation panel before the fork completes and provides a close control", async () => {
+  const [source, markup] = await Promise.all([
+    readFile(mainScriptPath, "utf8"),
+    readFile(new URL("../index.html", import.meta.url), "utf8"),
+  ]);
+  const createSource = source.slice(
+    source.indexOf(
+      "async function createTemporaryThread(sourceThreadId, turnId, selection = null) {",
+    ),
+    source.indexOf("async function sendTemporaryMessage() {"),
+  );
+  let finishFork;
+  let panelOpened = false;
+  const state = {
+    current: { id: "sample" },
+    temporaryCreating: false,
+    temporaryThreads: new Map(),
+    activeTemporaryBySource: new Map(),
+  };
+  const context = {
+    state,
+    $: () => ({ hidden: true, value: "" }),
+    tr: (key) => key,
+    renderTemporaryMessages: () => {},
+    openTemporaryPanel: () => {
+      panelOpened = true;
+    },
+    command: () => new Promise((resolve) => (finishFork = resolve)),
+  };
+  const create = runInNewContext(`${createSource}\ncreateTemporaryThread`, context);
+  const pending = create("sample", "turn-1");
+  assert.equal(panelOpened, true);
+  assert.equal(state.temporaryThread.creating, true);
+  assert.equal(state.temporaryThread.id, null);
+  assert.match(markup, /id="temporaryCloseTextBtn"[^>]*data-i18n="close"/);
+  assert.match(source, /\$\("temporaryCloseTextBtn"\)\.onclick = closePanels/);
+  finishFork({ thread: { id: "temp-1" } });
+  await pending;
+  assert.equal(state.temporaryThread.creating, false);
+  assert.equal(state.temporaryThread.id, "temp-1");
 });
 
 test("temporary conversations retain a separate ID for each source turn", async () => {
@@ -3086,7 +3987,7 @@ test("temporary conversations retain a separate ID for each source turn", async 
   const requests = [];
   const temporaryText = { value: "" };
   const state = {
-    current: { id: "manta" },
+    current: { id: "sample" },
     temporaryCreating: false,
     temporaryThreads: new Map(),
     activeTemporaryBySource: new Map(),
@@ -3104,10 +4005,10 @@ test("temporary conversations retain a separate ID for each source turn", async 
     },
   };
   const create = runInNewContext(`${createSource}\ncreateTemporaryThread`, context);
-  await create("manta", "turn-1");
+  await create("sample", "turn-1");
   state.temporaryThread.draft = "unfinished turn-1 question";
-  await create("manta", "turn-1");
-  await create("manta", "turn-2");
+  await create("sample", "turn-1");
+  await create("sample", "turn-2");
   assert.equal(temporaryText.value, "");
   assert.equal(requests.length, 2);
   assert.deepEqual(
@@ -3116,8 +4017,8 @@ test("temporary conversations retain a separate ID for each source turn", async 
   );
   assert.equal(state.temporaryThreads.size, 2);
   assert.equal(state.temporaryThread.id, "temp-2");
-  assert.equal(state.activeTemporaryBySource.get("manta"), "manta:turn-2");
-  await create("manta", "turn-1");
+  assert.equal(state.activeTemporaryBySource.get("sample"), "sample:turn-2");
+  await create("sample", "turn-1");
   assert.equal(state.temporaryThread.id, "temp-1");
   assert.equal(temporaryText.value, "unfinished turn-1 question");
 });
@@ -3137,7 +4038,7 @@ test("selected text seeds only the first question in its own temporary branch", 
   const textarea = { value: "" },
     requests = [];
   const state = {
-    current: { id: "manta" },
+    current: { id: "sample" },
     temporaryCreating: false,
     temporaryThreads: new Map(),
     activeTemporaryBySource: new Map(),
@@ -3163,7 +4064,7 @@ test("selected text seeds only the first question in its own temporary branch", 
     context,
   );
   const selection = { text: "still running", turnId: "active-turn", messageIndex: 7 };
-  await actions.createTemporaryThread("manta", "active-turn", selection);
+  await actions.createTemporaryThread("sample", "active-turn", selection);
   assert.equal(state.temporaryThread.selection.text, "still running");
   textarea.value = "Why?";
   await actions.sendTemporaryMessage();
@@ -3172,7 +4073,7 @@ test("selected text seeds only the first question in its own temporary branch", 
   textarea.value = "And then?";
   await actions.sendTemporaryMessage();
   assert.equal(requests[2].text, "And then?");
-  await actions.createTemporaryThread("manta", "active-turn");
+  await actions.createTemporaryThread("sample", "active-turn");
   assert.notEqual(state.temporaryThread.id, "temp-1");
 });
 
@@ -3216,12 +4117,12 @@ test("failed Temp turn keeps its text available for an explicit retry", async ()
   const textarea = { value: "Inspect this turn" };
   const temporary = {
     id: "temporary-thread",
-    sourceThreadId: "manta",
+    sourceThreadId: "sample",
     messages: [],
     activeTurnId: null,
   };
   const context = {
-    state: { current: { id: "manta" }, temporaryThread: temporary },
+    state: { current: { id: "sample" }, temporaryThread: temporary },
     $: () => textarea,
     newSubmissionId: () => "temp-submission",
     renderTemporaryMessages: () => {},
@@ -3245,11 +4146,11 @@ test("failed Temp turn does not overwrite another branch's draft", async () => {
     source.indexOf("async function transcribeAudio(audio) {"),
   );
   const textarea = { value: "First branch question" };
-  const first = { id: "temp-1", sourceThreadId: "manta", messages: [], activeTurnId: null };
-  const second = { id: "temp-2", sourceThreadId: "manta", draft: "Second branch draft" };
+  const first = { id: "temp-1", sourceThreadId: "sample", messages: [], activeTurnId: null };
+  const second = { id: "temp-2", sourceThreadId: "sample", draft: "Second branch draft" };
   let rejectRequest;
   const context = {
-    state: { current: { id: "manta" }, temporaryThread: first },
+    state: { current: { id: "sample" }, temporaryThread: first },
     $: () => textarea,
     newSubmissionId: () => "temp-submission",
     renderTemporaryMessages: () => {},
@@ -3273,13 +4174,13 @@ test("Temp composer sends plain text to its own session ID", async () => {
   const textarea = { value: "Inspect this turn" };
   const temporary = {
     id: "temp-123",
-    sourceThreadId: "manta",
+    sourceThreadId: "sample",
     messages: [],
     activeTurnId: null,
   };
   let sent;
   const context = {
-    state: { current: { id: "manta" }, temporaryThread: temporary },
+    state: { current: { id: "sample" }, temporaryThread: temporary },
     $: () => textarea,
     newSubmissionId: () => "temp-submission",
     renderTemporaryMessages: () => {},
@@ -3303,7 +4204,7 @@ test("a lost Steer response reconciles server acceptance without trapping the co
   );
   const message = { value: "Check the mounting slope" };
   const state = {
-    current: { id: "manta" },
+    current: { id: "sample" },
     composerAttachments: [],
     composerReference: null,
     pending: [],
@@ -3325,8 +4226,9 @@ test("a lost Steer response reconciles server acceptance without trapping the co
     renderPending: () => {},
     setComposerSubmitting: (value) => submitting.push(value),
     command: async (request) => {
-      calls.push(request.command);
-      throw new Error("request timed out after 30000 ms");
+      calls.push([request.command, request.submission_id]);
+      if (calls.length === 1) throw Object.assign(new Error("timeout"), { transport: true });
+      return { status: "accepted", replayed: true };
     },
     closeCommandPicker: () => {},
     resizeComposerTextarea: () => {},
@@ -3341,11 +4243,48 @@ test("a lost Steer response reconciles server acceptance without trapping the co
     tr: (key) => key,
   };
   await runInNewContext(`${writeSource}\nwrite("steer")`, context);
-  assert.deepEqual(calls, ["steer"]);
+  assert.deepEqual(calls, [["steer", "steer-attempt"], ["steer", "steer-attempt"]]);
   assert.equal(state.pending[0].status, "accepted");
   assert.equal(state.pendingInFlight.size, 0);
   assert.equal(message.value, "");
   assert.equal(submitting.at(-1), false);
+});
+
+test("uncertain writes keep one retryable card with the original attachment and ID", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  const write = source.slice(source.indexOf("async function write(name) {"), source.indexOf("function approval(name) {"));
+  for (const mode of ["steer", "send"]) {
+    const state = {
+      current: { id: "test" }, composerAttachments: [{ type: "uploaded_image", id: "receipt" }],
+      pending: [], pendingInFlight: new Set(), drafts: new Map(), attachmentDrafts: new Map(),
+      referenceDrafts: new Map(),
+    };
+    const input = { value: "Inspect" };
+    const context = {
+      state, $: () => input, voiceRecorder: null, newSubmissionId: () => "same-id",
+      pendingInputSummary, renderPending() {}, setComposerSubmitting() {},
+      command: async () => { throw Object.assign(new Error("timeout"), { transport: true }); },
+      closeCommandPicker() {}, resizeComposerTextarea() {}, saveDraft() {},
+      refreshPending: async () => { state.pending = []; }, renderComposerAttachments() {},
+      setComposerReference() {}, openThread: async () => {}, notify() {}, tr: key => key,
+    };
+    await runInNewContext(write + "\nwrite", context)(mode);
+    assert.equal(state.pending.length, 1);
+    const [item] = state.pending;
+    assert.equal(item.status, "unconfirmed");
+    assert.equal(item.retry_request.command, mode);
+    assert.equal(item.retry_request.submission_id, "same-id");
+    assert.equal(item.retry_request.attachments[0].id, "receipt");
+    assert.equal(item.draft_text, "Inspect");
+  }
+});
+
+test("a matching prompt cannot consume a message still in the native queue", () => {
+  const item = { id: "later", action: "queue", source: "app_server_queue", status: "queued",
+    after_message_index: 1, text: "again" };
+  const history = [{ role: "user", message_index: 2, content: [{ kind: "text", text: "again" }] }];
+  assert.deepEqual(reconcilePendingMessages([item], history), [item]);
+  assert.deepEqual(reconcilePendingMessages([{ ...item, status: "accepted" }], history), []);
 });
 
 test("a stale writer lock cannot silently turn an explicit Steer into Queue", async () => {
@@ -3356,7 +4295,7 @@ test("a stale writer lock cannot silently turn an explicit Steer into Queue", as
   );
   const message = { value: "Check the mounting slope" };
   const state = {
-    current: { id: "manta" },
+    current: { id: "sample" },
     composerAttachments: [],
     composerReference: null,
     pending: [],
@@ -3395,7 +4334,8 @@ test("a stale writer lock cannot silently turn an explicit Steer into Queue", as
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(calls, ["steer"]);
   assert.equal(state.pending[0].action, "steer");
-  assert.deepEqual(notifications, ["guidanceSteered"]);
+  assert.equal(state.pending[0].status, "accepted");
+  assert.deepEqual(notifications, []);
   finishHistoryRefresh();
   await writing;
 });
@@ -3422,7 +4362,8 @@ test("stale writer status keeps Steer selection and submit controls available", 
     return controls.get(id);
   };
   const state = {
-    current: { id: "manta" },
+    current: { id: "sample" },
+    composerAttachments: [],
     threadWriterLock: null,
     activeTurnId: "active-turn",
     composerSubmitting: false,
@@ -3431,6 +4372,8 @@ test("stale writer status keeps Steer selection and submit controls available", 
   const context = {
     state,
     demoMode: false,
+    syncApprovalMode() {},
+    originalPromptRetry: () => null,
     $: element,
     document: { querySelector: () => element("shell") },
     tr: (key) => key,
@@ -3440,6 +4383,7 @@ test("stale writer status keeps Steer selection and submit controls available", 
     syncVoiceCapability: () => {},
     syncComposerPlaceholder: () => {},
     renderAsyncQuestion: () => {},
+    renderTurnError: () => {},
   };
   runInNewContext(
     `${lockSource}\n${submitSource}\napplyThreadWriterLock({state: "checking", read_only: true})`,
@@ -3483,6 +4427,10 @@ test("a command timeout also covers a stalled response body", async () => {
     runInNewContext(`${sendSource}\nsendCommand({command: "steer"})`, context),
     /request timed out after 30000 ms/,
   );
+  await assert.rejects(
+    runInNewContext(`${sendSource}\nsendCommand({command: "messages"})`, context),
+    /request timed out after 30000 ms/,
+  );
 });
 
 test("a slow history page does not delay writer or queue state", async () => {
@@ -3503,9 +4451,13 @@ test("a slow history page does not delay writer or queue state", async () => {
     state,
     goalStateVersion: 0,
     snapshotIsCurrent,
-    $: (id) => ({ textContent: "", id }),
+    $: (id) => ({ textContent: "", id, blur() {}, replaceChildren() {} }),
+    syncSessionInstructions() {},
+    renderMessageTailStatus() {},
     renderAsyncQuestion: () => {},
+    renderTurnError: () => {},
     scheduleActivityFallback: () => {},
+    scheduleAsyncQuestionRefresh: () => {},
     applyThreadWriterLock: (lock) => locks.push(lock.state),
     syncTemporaryForCurrent: () => {},
     resetThreadViewState: () => {},
@@ -3521,12 +4473,13 @@ test("a slow history page does not delay writer or queue state", async () => {
     refreshActivity: async () => {},
     refreshEditableInterruptedTurn: async () => {},
     refreshAsyncQuestions: async () => {},
+    refreshLastTurnError: async () => {},
     fetchMessages: () => new Promise(() => {}),
     command: async (request) => {
       if (request.command === "thread_watch")
         return { writer_lock: { state: "owned" }, thread: { status: { type: "active" } } };
       if (request.command === "pending_messages")
-        return { messages: [{ id: "queued-1", thread_id: "manta", status: "queued" }] };
+        return { messages: [{ id: "queued-1", thread_id: "sample", status: "queued" }] };
       return { goal: null };
     },
     updateThreadLiveFromStatus: () => {},
@@ -3534,7 +4487,7 @@ test("a slow history page does not delay writer or queue state", async () => {
     renderGoalPanel: () => {},
   };
   runInNewContext(
-    `let pendingSnapshotGeneration = 0, pendingAppliedGeneration = 0;\n${openSource}\nopenThread({id: "manta", title: "Manta58", cwd: "/tmp"}, {quiet: true})`,
+    `${source.slice(source.indexOf("let pendingSnapshotGeneration"), source.indexOf("async function refreshPending("))}\n${openSource}\nopenThread({id: "sample", title: "sample", cwd: "/tmp"}, {quiet: true})`,
     context,
   );
   await new Promise((resolve) => setImmediate(resolve));
@@ -3548,7 +4501,7 @@ test("Queue remains actionable while writer status is still loading", async () =
     source.indexOf("function currentThreadQueueable() {"),
     source.indexOf("function requireCurrentThreadWriter() {"),
   );
-  const state = { current: { id: "manta" }, threadWriterLock: { state: "checking" } };
+  const state = { current: { id: "sample" }, threadWriterLock: { state: "checking" } };
   const context = { state };
   assert.equal(runInNewContext(`${queueableSource}\ncurrentThreadQueueable()`, context), true);
   state.threadWriterLock.state = "unavailable";
@@ -3564,7 +4517,7 @@ test("pending snapshots apply promptly and never overwrite a newer applied resul
     source.indexOf("async function deletePending(entry, button) {"),
   );
   const resolvers = [];
-  const state = { current: { id: "manta" }, pending: [] };
+  const state = { current: { id: "sample" }, pending: [] };
   const context = {
     state,
     command: () => new Promise((resolve) => resolvers.push(resolve)),
@@ -3660,4 +4613,180 @@ test("message cache keeps three recently used sessions", () => {
   assert.equal(cache.get("four").page, 4);
   assert.equal(cache.delete("three"), true);
   assert.equal(cache.get("three"), null);
+});
+
+test("applied receipt clears a local Steer outside loaded history", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  const merge = source.slice(source.indexOf("function mergePendingResponse("), source.indexOf("let pendingSnapshotGeneration"));
+  const local = { id: "sent", local_submission: true, status: "accepted" };
+  const merged = runInNewContext(merge + '\nmergePendingResponse([], true, [], ["sent"])', {
+    state: { pending: [local, { ...local, id: "still-pending" }], pendingInFlight: new Set() },
+    mergePendingSnapshot, reconcilePendingMessages,
+  });
+  assert.deepEqual(Array.from(merged, (item) => item.id), ["still-pending"]);
+});
+
+test("local prompt bridges the applied receipt until its own prompt appears", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  const merge = source.slice(source.indexOf("function mergePendingResponse("), source.indexOf("let pendingSnapshotGeneration"));
+  const state = { pending: [{ id: "mine", text: "hello", preview: true, local_submission: true,
+    status: "accepted", after_message_index: 7 }], pendingInFlight: new Set() };
+  const context = { state, mergePendingSnapshot, reconcilePendingMessages };
+  const update = runInNewContext(merge + "\nmergePendingResponse", context);
+  state.pending = update([], true, [], ["mine"]);
+  assert.equal(state.pending[0].handoff, true);
+  const user = (index, text) => ({ role: "user", message_index: index, content: [{ kind: "text", text }] });
+  state.pending = update([], true, [user(7, "hello"), user(8, "other")]);
+  assert.equal(state.pending.length, 1);
+  assert.equal(update([], true, [user(9, "hello")]).length, 0);
+});
+
+test("subagent tail preserves live events through stale snapshots and session switches", async () => {
+  const { subagentProgress } = await import("../src/subagent-progress.js");
+  const view = subagentProgress();
+  view.reset("parent");
+  const stale = view.request();
+  const worker = { type: "subAgentActivity", kind: "started", agentThreadId: "child", agentPath: "/parent/worker", id: "start", startedAtMs: 1000 };
+  assert.ok(view.event("parent", worker));
+  assert.equal(view.event("parent", worker), false);
+  assert.equal(view.snapshot("parent", stale, []), false);
+  view.snapshot("parent", view.request(), []);
+  assert.equal(view.agents.length, 1);
+  assert.ok(view.tracking);
+  view.snapshot("parent", view.request(), [{ ...view.agents[0], status: "running", tool: "terminal_wait", tool_running: true }]);
+  assert.equal(view.agents[0].tool, "terminal_wait");
+  view.event("parent", { ...worker, id: "end", kind: "completed", completedAtMs: 3000 });
+  assert.equal(view.tracking, false);
+  view.reset("another");
+  assert.equal(view.event("parent", worker), false);
+  assert.equal(view.agents.length, 0);
+});
+
+test("streamed queue wins over old reads and ignores other sessions", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  const state = { current: { id: "a" } };
+  const apply = runInNewContext(
+    source.slice(source.indexOf("let pendingSnapshotGeneration"), source.indexOf("async function refreshPending(")) + "\napplyPendingSnapshot",
+    { state, mergePendingResponse: messages => messages, renderPending() {} },
+  );
+  apply("a", { revision: 2, messages: ["queued"] }, 2);
+  apply("b", { revision: 4, messages: [] }, 3);
+  apply("a", { revision: 1, messages: [] }, 4);
+  assert.deepEqual(state.pending, ["queued"]);
+  apply("a", { revision: 5, messages: [] }, 5);
+  apply("a", { revision: 3, messages: ["queued"] }, 1);
+  assert.deepEqual(state.pending, []);
+});
+
+test("Steer acceptance waits for committed input, then stale snapshots cannot resurrect it", async () => {
+  const { recordSteerReceipt } = await import("../src/pending-state.js");
+  const entry = { action: "steer", thread_id: "t", id: "client", status: "accepted", preview: true };
+  const state = { pending: [entry], steerReceipts: new Map(), pendingInFlight: new Set(["client"]) };
+  const remote = [{ ...entry }];
+  const item = { type: "userMessage", id: "server", clientId: "client" };
+  assert.equal(recordSteerReceipt(state, "other", item), false);
+  assert.equal(entry.status, "accepted");
+  assert.equal(recordSteerReceipt(state, "t", item), true);
+  assert.equal(entry.status, "applied");
+  assert.equal(recordSteerReceipt(state, "t", item), false);
+  const source = await readFile(mainScriptPath, "utf8");
+  const merge = source.slice(source.indexOf("function mergePendingResponse("), source.indexOf("let pendingSnapshotGeneration"));
+  const update = runInNewContext(merge + "\nmergePendingResponse", { state, mergePendingSnapshot, reconcilePendingMessages });
+  state.pending = update(remote, true, []);
+  assert.equal(state.pending[0].status, "applied");
+  state.pending = update(remote, true, [{ role: "user", id: "server" }]);
+  assert.equal(state.pending.length, 0);
+  assert.equal(update(remote, true, []).length, 0);
+});
+
+test("Steer separates tool groups without completing the protocol turn", async () => {
+  const { endsToolPhase } = await import("../src/thread-activity-state.js");
+  const state = activeActivityOverlay("turn", "tool", { id: "current" });
+  const input = { turnId: "turn", item: { type: "userMessage" } };
+  assert.equal(endsToolPhase(state, "item/started", input), false);
+  assert.equal(endsToolPhase(state, "item/completed", input), true);
+  assert.equal(endsToolPhase(state, "item/completed", { ...input, turnId: "old" }), false);
+  assert.equal(endsToolPhase(state, "item/completed", { turnId: "turn" }, "old"), false);
+  assert.equal(endsToolPhase(state, "item/completed", { turnId: "turn" }, "current"), true);
+  assert.equal(endsToolPhase(state, "item/started", { turnId: "turn", item: { type: "reasoning" } }), true);
+  const before = { turn_id: "turn", role: "assistant", tools: [{ call_id: "old" }] };
+  const steer = { turn_id: "turn", role: "user" };
+  assert.equal(activeToolGroupTarget([before, steer], "turn", "next"), null);
+});
+
+test("only explicitly pinned folders move, other projects and native pins remain available", async () => {
+  const { pinContents } = await import("../src/pin-layout.js");
+  const projects = ["a", "b", "c"].map((path) => ({ path, kind: "project" }));
+  const tasks = [{id:"first"}, {id:"second"}];
+  const layout = {show_projects:true, show_scheduled:true, pinned_projects:["b"]};
+  assert.deepEqual(pinContents([...projects, {kind:"section"}], tasks, layout), {folders:[projects[1]],tasks});
+  assert.deepEqual(pinContents(projects, tasks, {}), {folders:[],tasks:[]});
+});
+
+test("pull at the history edge starts one visible request even without a scroll event", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  const state = { current: { id: "a" }, openToken: 1, hasMore: true, before: 30 };
+  const button = { setAttribute(key, value) { this[key] = value; } };
+  let top = 400, calls = 0, reject, pending;
+  const pull = runInNewContext([
+    source.slice(source.indexOf("function setOlderLoading"), source.indexOf("function targetRequest")),
+    source.slice(source.indexOf("const markUserMessageScroll ="), source.indexOf("let messageTouchY")),
+    '() => markUserMessageScroll("up")',
+  ].join("\n"), {
+    state, tr: key => key, $: () => ({ querySelector: () => button }),
+    messageScrollMetrics: () => ({ top, client: 600 }),
+    settleMessageInteraction() {}, messageScrollIntentVersion: 0, messageUserInteracting: false,
+    run(action) { pending = action(); },
+    fetchMessages() { calls++; return new Promise((_, fail) => { reject = fail; }); },
+  });
+  pull();
+  assert.equal(calls, 0);
+  top = 120;
+  pull();
+  top = 0;
+  pull();
+  assert.equal(calls, 1);
+  assert.equal(button["aria-busy"], "true");
+  reject(new Error("offline"));
+  await assert.rejects(pending, /offline/);
+  assert.equal(button.disabled, false);
+  pull();
+  assert.equal(calls, 2);
+  reject(new Error("offline"));
+  await assert.rejects(pending, /offline/);
+});
+
+test("saved drafts survive matching history and stay out of queue until explicitly sent", async () => {
+  const draft = { id: "draft-1", action: "draft", text: "later", after_message_index: 0 };
+  assert.deepEqual(reconcilePendingMessages([draft], [
+    { role: "user", text: "later", message_index: 1 },
+  ]), [draft]);
+});
+
+test("fork opens before a slow sidebar refresh and respects a later session switch", async () => {
+  const source = await readFile(mainScriptPath, "utf8");
+  const opened = [], state = { current: { id: "parent" } };
+  const createFork = () => runInNewContext(
+    source.slice(source.indexOf("async function forkThread("), source.indexOf("const MAX_COMPOSER_ATTACHMENTS")) +
+      "\nforkThread",
+    {
+      state, forkSource: { threadId: "parent", turnId: "selected" },
+      $: () => ({}), tr: key => key, notify() {},
+      pendingForks: new Set(), closeForkDialog() {}, setTimeout: fn => fn(),
+      command: async request => {
+        if (request.command === "thread_fork_start") {
+          assert.equal(request.worktree, false);
+          return { job_id: "test" };
+        }
+        assert.equal(request.job_id, "test");
+        return { thread: { id: "child" } };
+      },
+      openThread: async thread => opened.push(thread.id),
+      loadProjects: () => new Promise(() => {}),
+    },
+  );
+  await createFork()(false);
+  state.current.id = "another";
+  await createFork()(false);
+  assert.deepEqual(opened, ["child"]);
 });

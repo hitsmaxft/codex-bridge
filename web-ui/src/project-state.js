@@ -1,5 +1,11 @@
 export const EXPANDED_PROJECTS_STORAGE_KEY = "codex-bridge.expanded-projects.v1";
 
+export function hasNewActiveThreads(previousStates, activeIds) {
+  return activeIds.some(
+    (id) => typeof id === "string" && id && previousStates.get(id) !== "active",
+  );
+}
+
 export function recentSidebarThreads(recentThreads, pinnedThreads, limit = 50) {
   const pinned = pinnedThreads.slice(0, limit);
   const pinnedIds = new Set(pinnedThreads.map((thread) => thread.id));

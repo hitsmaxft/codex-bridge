@@ -71,7 +71,11 @@ export function mergePendingSnapshot(remote, local, inFlightIds) {
       const previous = localById.get(entry.id);
       return {
         ...entry,
+        ...(previous?.preview ? { preview: true } : {}),
         ...(previous?.local_submission ? { local_submission: true } : {}),
+        ...(previous && Object.hasOwn(previous, "draft_text")
+          ? { draft_text: previous.draft_text, attachments: previous.attachments }
+          : {}),
         ...(previous?.status === "accepted" && ["queueing", "steering"].includes(entry.status)
           ? { status: "accepted" }
           : {}),
@@ -83,22 +87,32 @@ export function mergePendingSnapshot(remote, local, inFlightIds) {
           !ids.has(entry.id) &&
           (inFlightIds.has(entry.id) || (entry.local_submission && entry.status !== "failed")),
       )
-      .map((entry) =>
-        entry.local_submission && entry.status === "queued" && !inFlightIds.has(entry.id)
-          ? { ...entry, status: "accepted" }
-          : entry,
-      ),
+      .map((entry) => {
+        if (!entry.local_submission || inFlightIds.has(entry.id)) return entry;
+        return { ...entry, status: "unconfirmed" };
+      }),
   ];
+}
+
+export function restorePendingDraft(currentText, currentAttachments, text, attachments, limit) {
+  const restored = Array.isArray(attachments) ? attachments : [];
+  if (currentAttachments.length + restored.length > limit) return null;
+  return {
+    text: [currentText.trim(), String(text || "").trim()].filter(Boolean).join("\n\n"),
+    attachments: [...currentAttachments, ...restored],
+  };
 }
 
 export function reconcilePendingMessages(entries, authoritativeMessages) {
   const claimed = new Set(),
     messages = Array.isArray(authoritativeMessages) ? authoritativeMessages : [];
   return entries.filter((entry) => {
+    if (entry.action === "draft" ||
+        (entry.status === "queued" && entry.source === "app_server_queue")) return true;
     const fingerprint = pendingFingerprint(entry);
     const landedAt = messages.findIndex((message, index) => {
       if (claimed.has(index) || message.role !== "user") return false;
-      if (message.id && message.id === entry.id) return true;
+      if (message.id && (message.id === entry.id || message.id === entry.landedMessageId)) return true;
       if (!Number.isSafeInteger(entry.after_message_index)) return false;
       if (message.message_index <= entry.after_message_index) return false;
       return messageFingerprint(message) === fingerprint;
@@ -107,4 +121,19 @@ export function reconcilePendingMessages(entries, authoritativeMessages) {
     claimed.add(landedAt);
     return false;
   });
+}
+
+// Keep receipts across late HTTP acknowledgements and older queue snapshots.
+export function recordSteerReceipt(state, threadId, item) {
+  if (item?.type !== "userMessage" || !item.clientId || !item.id) return false;
+  const key = threadId + "/" + item.clientId;
+  if (state.steerReceipts.has(key)) return false;
+  state.steerReceipts.set(key, item.id);
+  if (state.steerReceipts.size > 256)
+    state.steerReceipts.delete(state.steerReceipts.keys().next().value);
+  const entry = state.pending.find((e) =>
+    e.action === "steer" && e.thread_id === threadId && e.id === item.clientId);
+  if (!entry) return false;
+  Object.assign(entry, { status: "applied", handoff: true, landedMessageId: item.id });
+  return true;
 }

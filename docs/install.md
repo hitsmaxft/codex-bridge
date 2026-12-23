@@ -99,6 +99,9 @@ public_origins = []
 # visible_directories = ["~/projects"]
 
 [services]
+# Preview: send session questions, asynchronous updates and 200-character final-answer excerpts
+# to the existing Telegram bot's configured private chat.
+telegram_session_sync = false
 manage_app_server = true
 desktop_interposition = false
 ws_bridge_listen = "127.0.0.1:18790"
@@ -243,6 +246,18 @@ prevents two current Bridge daemons from managing writers for one history store.
 older or independently launched app-server participate in the lock, so process detection is a
 safety fence rather than a transactional guarantee. For strict isolation, give unrelated
 app-server instances different `CODEX_HOME` directories; their histories will also be separate.
+
+### Optional Whiskey transcription
+
+Bridge can use the separate [Whiskey](https://github.com/hitsmaxft/whiskey) service for speech transcription. Start Whiskey on loopback, run the installer with `--whiskey` and configure the service as shown below.
+
+```toml
+[services.whiskey]
+enabled = true
+listen = "127.0.0.1:18793"
+```
+
+Whiskey and Whisper can both be configured. Select the active backend in **Settings → General → Voice recognition backend**; Bridge saves the choice and starts Whisper only while selected.
 
 ### Optional local Whisper transcription
 

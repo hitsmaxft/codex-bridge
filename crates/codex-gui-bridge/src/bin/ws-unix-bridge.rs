@@ -272,7 +272,8 @@ mod tests {
         )
         .await?;
         desktop.send(Message::text(request.clone())).await?;
-        let response = timeout(TEST_TIMEOUT, desktop.next())
+        // The unoptimized test transfers 16 MiB in each direction on a shared builder.
+        let response = timeout(Duration::from_secs(30), desktop.next())
             .await
             .context("timed out waiting for fake app-server response")?;
         match response {

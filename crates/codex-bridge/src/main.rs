@@ -2,13 +2,15 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read as _, Write};
+use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{
+    DirBuilderExt, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -24,6 +26,7 @@ use axum::{Json, Router};
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use clap::{Parser, ValueEnum};
+use codex_bridge::delegation::{self, MessageOrigin};
 use codex_bridge::{
     default_codex_home, default_socket_path, BackendFailure, ClientPerformanceSample,
     CodexCliBackend, ComposerAttachment, HostExecFailure, HostExecutor, Request, Response,
@@ -40,11 +43,17 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command as TokioCommand;
 use tokio::sync::{mpsc, watch};
 
+mod async_question_dismissals;
 mod passkey_auth;
 mod pasted_text;
+mod telegram_sync;
+mod unified_agent;
 mod weekly_usage_history;
+#[cfg(feature = "whiskey")]
+mod whiskey;
 #[cfg(feature = "whisper")]
 mod whisper;
+use async_question_dismissals::AsyncQuestionDismissals;
 use weekly_usage_history::WeeklyUsageHistory;
 
 const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
@@ -53,7 +62,8 @@ const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 const MAX_COMPOSER_ATTACHMENTS: usize = 6;
 const MAX_ATTACHMENT_URL_BYTES: usize = 6 * 1024 * 1024;
 const MAX_ATTACHMENT_TOTAL_BYTES: usize = 10 * 1024 * 1024;
-const MAX_DOWNLOAD_BYTES: u64 = 33 * 1024 * 1024;
+const MAX_PREVIEW_BYTES: u64 = 33 * 1024 * 1024;
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const DESKTOP_WS_MAX_BYTES: usize = 64 << 20;
 const DOWNLOAD_TICKET_TTL: Duration = Duration::from_secs(5 * 60);
 const PROJECT_INDEX_TTL: Duration = Duration::from_secs(10);
@@ -231,6 +241,8 @@ struct WebUiFileConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ServiceFileConfig {
+    #[serde(default)]
+    telegram_session_sync: bool,
     manage_app_server: Option<bool>,
     desktop_interposition: Option<bool>,
     ws_bridge_listen: Option<SocketAddr>,
@@ -238,6 +250,15 @@ struct ServiceFileConfig {
     app_server_environment: Option<HashMap<String, String>>,
     #[serde(default)]
     whisper: WhisperFileConfig,
+    #[serde(default)]
+    whiskey: WhiskeyFileConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WhiskeyFileConfig {
+    enabled: Option<bool>,
+    listen: Option<SocketAddr>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -275,12 +296,14 @@ struct RuntimeArgs {
     web_ui_no_auth: bool,
     web_ui_public_origin: Vec<String>,
     web_ui_visible_directories: Vec<PathBuf>,
+    telegram_session_sync: bool,
     manage_app_server: bool,
     desktop_interposition: bool,
     ws_bridge_listen: SocketAddr,
     ws_bridge_bin: Option<PathBuf>,
     app_server_environment: HashMap<String, String>,
     whisper: Option<WhisperRuntimeConfig>,
+    whiskey: Option<WhiskeyRuntimeConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -292,6 +315,11 @@ struct WhisperRuntimeConfig {
     prompt: Option<String>,
     simplify_chinese: bool,
     threads: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct WhiskeyRuntimeConfig {
+    listen: SocketAddr,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -310,6 +338,7 @@ struct CodexGuiStatus {
 
 #[derive(Clone)]
 struct BridgeState {
+    dispatches: Arc<ActiveDispatches>,
     socket_path: Arc<PathBuf>,
     session_store: Arc<SessionStore>,
     projectless_workspace_root: Arc<PathBuf>,
@@ -317,6 +346,8 @@ struct BridgeState {
     host_executor: Arc<HostExecutor>,
     selected_thread: Arc<RwLock<Option<String>>>,
     pending_messages: Arc<PendingMessages>,
+    async_question_dismissals: Arc<AsyncQuestionDismissals>,
+    unified_agent: Option<Arc<unified_agent::UnifiedAgent>>,
     app_server_tools: Arc<AppServerToolCache>,
     app_server_projects: Arc<AppServerProjectCache>,
     thread_create_jobs: Arc<ThreadCreateJobs>,
@@ -332,11 +363,52 @@ struct BridgeState {
     managed_app_server_control: Option<ManagedAppServerControl>,
     ws_bridge_status: Option<watch::Receiver<ManagedProcessStatus>>,
     whisper: Option<WhisperRuntimeConfig>,
+    whiskey: Option<WhiskeyRuntimeConfig>,
+    audio_backend: Arc<RwLock<String>>,
+    audio_backend_path: PathBuf,
     whisper_needed: Option<watch::Sender<bool>>,
     whisper_status: Option<watch::Receiver<ManagedProcessStatus>>,
     codex_gui_status: Arc<RwLock<CodexGuiStatus>>,
     server_capabilities: Arc<RwLock<Value>>,
     performance: Arc<PerformanceLog>,
+}
+
+#[derive(Default)]
+struct ActiveDispatches {
+    accepting: AtomicBool,
+    count: AtomicUsize,
+}
+
+struct DispatchGuard(Arc<ActiveDispatches>);
+
+impl Drop for DispatchGuard {
+    fn drop(&mut self) {
+        self.0.count.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl ActiveDispatches {
+    fn start(self: &Arc<Self>) -> Option<DispatchGuard> {
+        if !self.accepting.load(Ordering::Acquire) {
+            return None;
+        }
+        self.count.fetch_add(1, Ordering::AcqRel);
+        if !self.accepting.load(Ordering::Acquire) {
+            self.count.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(DispatchGuard(Arc::clone(self)))
+    }
+
+    async fn drain(&self) {
+        self.accepting.store(false, Ordering::Release);
+        let wait = async {
+            while self.count.load(Ordering::Acquire) != 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(15), wait).await;
+    }
 }
 
 const COMPOSER_ACTIVE_REFRESH: Duration = Duration::from_secs(60);
@@ -628,8 +700,18 @@ struct WebLoginForm {
     password: String,
 }
 
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum InstructionAction {
+    List,
+    Open,
+}
+
 #[derive(Debug, Deserialize)]
 struct FileTicketRequest {
+    #[serde(default)]
+    session_agents: bool,
+    instruction_action: Option<InstructionAction>,
     thread_id: String,
     path: String,
     #[serde(default)]
@@ -641,10 +723,16 @@ struct FileTicketRequest {
 #[derive(Debug, Deserialize)]
 struct FileDownloadQuery {
     ticket: String,
+    #[serde(default)]
+    thumbnail: bool,
+    #[serde(default)]
+    inline_video: bool,
 }
 
 #[derive(Debug, Serialize)]
 struct FilePreviewResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<PathBuf>,
     kind: &'static str,
     name: String,
     mime_type: String,
@@ -652,6 +740,8 @@ struct FilePreviewResponse {
     download_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     preview_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thumbnail_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     content: Option<String>,
 }
@@ -865,7 +955,7 @@ fn thread_run_snapshot_event(run_states: &SessionRunStates) -> Value {
     })
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PendingMessage {
     id: String,
     thread_id: String,
@@ -880,17 +970,221 @@ struct PendingMessage {
     after_message_index: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    completed_at_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    submitted_at_ms: u64,
+}
+
+const SUBMISSION_RECEIPT_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+const SUBMISSION_RECEIPT_PREFIX_CHARS: usize = 32;
+
+impl PendingMessage {
+    fn recent_receipt(&self, now: u64) -> bool {
+        let timestamp = if self.submitted_at_ms == 0 {
+            self.completed_at_ms
+        } else {
+            self.submitted_at_ms
+        };
+        timestamp >= now.saturating_sub(SUBMISSION_RECEIPT_TTL_MS)
+    }
+
+    fn matches_submission(&self, thread_id: &str, text: &str, action: &str) -> bool {
+        self.thread_id == thread_id
+            && self.action == action
+            && if self.completed_at_ms == 0 {
+                self.text == text
+            } else {
+                Self::receipt_prefix(&self.text) == Self::receipt_prefix(text)
+            }
+    }
+
+    fn compact_receipt(&mut self) {
+        self.text = Self::receipt_prefix(&self.text);
+    }
+
+    fn receipt_prefix(text: &str) -> String {
+        let prefix = |s: &str| {
+            s.chars()
+                .take(SUBMISSION_RECEIPT_PREFIX_CHARS)
+                .collect::<String>()
+        };
+        match delegation::parse(text) {
+            Some((source, body)) => delegation::envelope(source, &prefix(&body)),
+            None => prefix(text),
+        }
+    }
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+fn now_epoch_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct SavedDraft {
+    id: String,
+    thread_id: String,
+    text: String,
+    attachments: Vec<ComposerAttachment>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PendingJournal {
+    #[serde(default)]
+    drafts: Vec<SavedDraft>,
+    #[serde(default)]
+    next_id: u64,
+    entries: Vec<PendingMessage>,
+    completed: VecDeque<PendingMessage>,
+    original_inputs: HashMap<String, Value>,
 }
 
 #[derive(Debug, Default)]
 struct PendingMessages {
+    drafts: RwLock<Vec<SavedDraft>>,
+    draft_operation: Mutex<()>,
     next_id: AtomicU64,
     entries: RwLock<Vec<PendingMessage>>,
     completed: RwLock<VecDeque<PendingMessage>>,
+    original_inputs: RwLock<HashMap<String, Value>>,
     queue_operation: Mutex<()>,
+    journal_path: Option<PathBuf>,
+    journal_write: Mutex<Vec<u8>>,
 }
 
 impl PendingMessages {
+    fn load(path: PathBuf) -> Result<Self> {
+        let mut journal: PendingJournal = match fs::read(&path) {
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).context("invalid pending message journal")?
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => PendingJournal::default(),
+            Err(error) => return Err(error).context("could not read pending message journal"),
+        };
+        let next_id = journal.next_id.max(
+            journal
+                .entries
+                .iter()
+                .chain(journal.completed.iter())
+                .filter_map(|entry| entry.id.strip_prefix("bridge-")?.parse::<u64>().ok())
+                .max()
+                .unwrap_or(0),
+        );
+        let now = now_epoch_millis();
+        // A crash after a confirmed send but before draft removal must not
+        // make that message available to send again after receipt expiry.
+        journal.drafts.retain(|draft| {
+            !journal.completed.iter().chain(&journal.entries).any(|entry| {
+                entry.id == draft.id && entry.thread_id == draft.thread_id &&
+                matches!(entry.status.as_str(), "queued" | "accepted" | "applied")
+            })
+        });
+        journal.completed.retain(|entry| entry.recent_receipt(now));
+        for entry in &mut journal.completed {
+            entry.compact_receipt();
+        }
+        Ok(Self {
+            next_id: AtomicU64::new(next_id),
+            drafts: RwLock::new(journal.drafts),
+            draft_operation: Mutex::new(()),
+            entries: RwLock::new(journal.entries),
+            completed: RwLock::new(journal.completed),
+            original_inputs: RwLock::new(journal.original_inputs),
+            queue_operation: Mutex::new(()),
+            journal_path: Some(path),
+            journal_write: Mutex::new(Vec::new()),
+        })
+    }
+
+    // Serialized by draft_operation. Never hold the drafts lock across journal I/O.
+    fn update_drafts(&self, edit: impl FnOnce(&mut Vec<SavedDraft>)) -> Result<()> {
+        let previous = {
+            let mut drafts = self.drafts.write().expect("draft lock");
+            let previous = drafts.clone();
+            edit(&mut drafts);
+            previous
+        };
+        if let Err(error) = self.persist_checked() {
+            *self.drafts.write().expect("draft lock") = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn persist_checked(&self) -> Result<()> {
+        let Some(path) = &self.journal_path else {
+            return Ok(());
+        };
+        let mut last_written = self
+            .journal_write
+            .lock()
+            .map_err(|_| anyhow::anyhow!("pending journal lock poisoned"))?;
+        let snapshot = {
+            // Reconciliation moves an entry to completed while holding entries.
+            let entries = self.entries.read().expect("pending entries lock");
+            PendingJournal {
+                next_id: self.next_id.load(Ordering::Relaxed),
+                drafts: self.drafts.read().expect("draft lock").clone(),
+                entries: entries.clone(),
+                completed: self
+                    .completed
+                    .read()
+                    .expect("pending completed lock")
+                    .clone(),
+                original_inputs: self
+                    .original_inputs
+                    .read()
+                    .expect("pending inputs lock")
+                    .clone(),
+            }
+        };
+        let bytes = serde_json::to_vec(&snapshot)?;
+        if *last_written == bytes {
+            return Ok(());
+        }
+        (|| -> Result<()> {
+            let parent = path.parent().context("pending journal has no parent")?;
+            fs::create_dir_all(parent)?;
+            let temporary = path.with_extension("json.tmp");
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&temporary)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            fs::rename(&temporary, path)?;
+            Ok(())
+        })()?;
+        *last_written = bytes;
+        Ok(())
+    }
+
+    fn persist(&self) {
+        if let Err(error) = self.persist_checked() {
+            eprintln!("could not persist pending message journal: {error:#}");
+        }
+    }
+
+    fn remember_input(&self, id: &str, input: &[Value]) {
+        if let Ok(mut saved) = self.original_inputs.write() {
+            saved.insert(id.to_owned(), Value::Array(input.to_vec()));
+        }
+        self.persist();
+    }
+
+    fn original_input(&self, id: &str) -> Option<Value> {
+        self.original_inputs.read().ok()?.get(id).cloned()
+    }
+
     fn begin(
         &self,
         thread_id: &str,
@@ -915,24 +1209,21 @@ impl PendingMessages {
                 self.next_id.fetch_add(1, Ordering::Relaxed) + 1
             ),
         };
-        if let Ok(completed) = self.completed.read() {
-            if let Some(existing) = completed.iter().find(|entry| entry.id == id) {
-                return if existing.thread_id == thread_id
-                    && existing.text == text
-                    && existing.action == action
-                {
-                    Ok((id, false))
-                } else {
-                    Err("submission_id is already used by a different message")
-                };
-            }
-        }
         if let Ok(mut entries) = self.entries.write() {
-            if let Some(existing) = entries.iter().find(|entry| entry.id == id) {
-                return if existing.thread_id == thread_id
-                    && existing.text == text
-                    && existing.action == action
+            if let Ok(completed) = self.completed.read() {
+                if let Some(existing) = completed
+                    .iter()
+                    .find(|entry| entry.id == id && entry.recent_receipt(now_epoch_millis()))
                 {
+                    return if existing.matches_submission(thread_id, text, action) {
+                        Ok((id, false))
+                    } else {
+                        Err("submission_id is already used by a different message")
+                    };
+                }
+            }
+            if let Some(existing) = entries.iter().find(|entry| entry.id == id) {
+                return if existing.matches_submission(thread_id, text, action) {
                     Ok((id, false))
                 } else {
                     Err("submission_id is already used by a different message")
@@ -949,8 +1240,11 @@ impl PendingMessages {
                 turn_id: None,
                 after_message_index,
                 error: None,
+                completed_at_ms: 0,
+                submitted_at_ms: now_epoch_millis(),
             });
         }
+        self.persist();
         Ok((id, true))
     }
 
@@ -961,17 +1255,20 @@ impl PendingMessages {
                 entry.error = error;
             }
         }
+        self.persist();
     }
 
     fn finish_queue(&self, id: &str, queued_submission_id: String) {
         if let Ok(mut entries) = self.entries.write() {
             if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
                 entry.status = "queued".to_owned();
+                entry.action = "queue".to_owned();
                 entry.source = "app_server_queue".to_owned();
                 entry.queued_submission_id = Some(queued_submission_id);
                 entry.error = None;
             }
         }
+        self.persist();
     }
 
     fn accept(&self, id: &str, turn_id: Option<String>) {
@@ -980,7 +1277,57 @@ impl PendingMessages {
                 entry.status = "accepted".to_owned();
                 entry.turn_id = turn_id.or_else(|| entry.turn_id.clone());
                 entry.error = None;
+            } else if let Some(turn_id) = turn_id {
+                // History can confirm delivery before turn/start returns its receipt.
+                if let Ok(mut completed) = self.completed.write() {
+                    if let Some(entry) = completed.iter_mut().find(|entry| entry.id == id) {
+                        entry.turn_id.get_or_insert(turn_id);
+                    }
+                }
             }
+        }
+        self.persist();
+    }
+
+    fn target(&self, id: &str, turn_id: &str) {
+        if let Ok(mut entries) = self.entries.write() {
+            if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
+                entry.turn_id = Some(turn_id.to_owned());
+            }
+        }
+        self.persist();
+    }
+
+    fn recovery_candidates(&self) -> Vec<PendingMessage> {
+        self.entries
+            .read()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.action == "steer"
+                            && matches!(
+                                entry.status.as_str(),
+                                "steering" | "accepted" | "recovering" | "delivery_unconfirmed"
+                            )
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn prune_completed(&self) {
+        let now = now_epoch_millis();
+        let changed = if let Ok(mut completed) = self.completed.write() {
+            let before = completed.len();
+            completed.retain(|entry| entry.recent_receipt(now));
+            before != completed.len()
+        } else {
+            false
+        };
+        if changed {
+            self.persist();
         }
     }
 
@@ -996,7 +1343,7 @@ impl PendingMessages {
                     .read()
                     .ok()?
                     .iter()
-                    .find(|entry| entry.id == id)
+                    .find(|entry| entry.id == id && entry.recent_receipt(now_epoch_millis()))
                     .cloned()
             })
     }
@@ -1010,12 +1357,22 @@ impl PendingMessages {
         let Ok(mut entries) = self.entries.write() else {
             return Vec::new();
         };
+        let previous_entries = entries.clone();
         let mut messages_by_thread = HashMap::new();
         let mut landed = HashSet::new();
         let mut verified_turns = HashSet::new();
         let completed = entries
             .iter()
+            .filter(|entry| thread_id.is_none_or(|id| entry.thread_id == id))
             .filter_map(|entry| {
+                // Identical text in history cannot consume a still-queued native ID.
+                if entry.action == "queue" && queued.iter().any(|native| {
+                    native.thread_id == entry.thread_id && (native.id == entry.id ||
+                        (entry.queued_submission_id.is_some() &&
+                         entry.queued_submission_id == native.queued_submission_id))
+                }) {
+                    return None;
+                }
                 let messages = messages_by_thread
                     .entry(entry.thread_id.clone())
                     .or_insert_with(|| {
@@ -1051,7 +1408,7 @@ impl PendingMessages {
                     }
                 }
                 let target_turn = (entry.action == "steer"
-                    && entry.status == "accepted"
+                    && matches!(entry.status.as_str(), "accepted" | "delivery_unconfirmed")
                     && entry.turn_id.is_some())
                 .then(|| {
                     session_store
@@ -1067,14 +1424,11 @@ impl PendingMessages {
                     && target_turn.as_ref().is_some_and(|messages| {
                         accepted_steer_landed_in_turn(entry, messages, &mut landed)
                     });
-                let finished_turn = !landed_in_history
-                    && !landed_in_turn
-                    && target_turn
-                        .as_ref()
-                        .is_some_and(|messages| accepted_steer_turn_finished(entry, messages));
-                (landed_in_history || landed_in_turn || finished_turn).then(|| {
+                (landed_in_history || landed_in_turn).then(|| {
                     let mut completed = entry.clone();
                     completed.status = "applied".to_owned();
+                    completed.completed_at_ms = now_epoch_millis();
+                    completed.compact_receipt();
                     completed
                 })
             })
@@ -1083,7 +1437,11 @@ impl PendingMessages {
             .iter()
             .map(|entry| entry.id.as_str())
             .collect::<HashSet<_>>();
+        let had_completed = !completed_ids.is_empty();
         entries.retain(|entry| !completed_ids.contains(entry.id.as_str()));
+        if let Ok(mut saved) = self.original_inputs.write() {
+            saved.retain(|id, _| !completed_ids.contains(id.as_str()));
+        }
         for entry in entries.iter_mut() {
             let Some((start, messages)) = messages_by_thread.get(&entry.thread_id) else {
                 continue;
@@ -1097,29 +1455,41 @@ impl PendingMessages {
                         .to_owned(),
                 );
             }
+            if entry.action == "steer"
+                && entry.status == "accepted"
+                && entry.turn_id.as_ref().is_some_and(|turn_id| {
+                    session_store
+                        .read_turn_messages(&entry.thread_id, turn_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|turn| accepted_steer_turn_finished(entry, &turn))
+                })
+            {
+                entry.status = "delivery_unconfirmed".to_owned();
+            }
         }
         if !completed.is_empty() {
             if let Ok(mut tombstones) = self.completed.write() {
+                let now = now_epoch_millis();
+                tombstones.retain(|entry| entry.recent_receipt(now));
                 for entry in completed {
                     if tombstones.iter().all(|existing| existing.id != entry.id) {
                         tombstones.push_back(entry);
                     }
                 }
-                while tombstones.len() > 1024 {
-                    tombstones.pop_front();
-                }
             }
         }
         let mut matched_queue_ids = HashSet::new();
-        for entry in entries
-            .iter_mut()
-            .filter(|entry| entry.action == "queue" && entry.status != "failed")
-        {
+        for entry in entries.iter_mut().filter(|entry| {
+            entry.action == "queue"
+                && entry.status != "failed"
+                && thread_id.is_none_or(|id| entry.thread_id == id)
+        }) {
             if let Some(queued_entry) = queued.iter().find(|queued_entry| {
                 !matched_queue_ids.contains(&queued_entry.id)
                     && queued_entry.thread_id == entry.thread_id
-                    && (entry.queued_submission_id.as_deref()
-                        == queued_entry.queued_submission_id.as_deref()
+                    && ((entry.queued_submission_id.is_some()
+                        && entry.queued_submission_id == queued_entry.queued_submission_id)
                         || queued_entry.id == entry.id
                         || (entry.queued_submission_id.is_none()
                             && entry.source != "app_server_queue"
@@ -1147,17 +1517,155 @@ impl PendingMessages {
                 combined.push(queued_entry);
             }
         }
+        let changed = had_completed || *entries != previous_entries;
+        drop(entries);
+        if changed {
+            self.persist();
+        }
         combined
             .into_iter()
             .filter(|entry| thread_id.is_none_or(|thread_id| entry.thread_id == thread_id))
             .collect()
     }
 
+    fn merged_queue_ids(&self, thread_id: &str, native: &[PendingMessage]) -> HashSet<String> {
+        let queue_ids: HashSet<_> = native
+            .iter()
+            .filter_map(|entry| entry.queued_submission_id.as_deref())
+            .collect();
+        let mut ids: HashSet<_> = native.iter().map(|entry| entry.id.clone()).collect();
+        if let Ok(entries) = self.entries.read() {
+            ids.extend(
+                entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.thread_id == thread_id
+                            && entry.action == "queue"
+                            && entry
+                                .queued_submission_id
+                                .as_deref()
+                                .is_some_and(|id| queue_ids.contains(id))
+                    })
+                    .map(|entry| entry.id.clone()),
+            );
+        }
+        ids
+    }
+
     fn dismiss(&self, id: &str, thread_id: &str) {
         if let Ok(mut entries) = self.entries.write() {
             entries.retain(|entry| entry.id != id || entry.thread_id != thread_id);
         }
+        if let Ok(mut saved) = self.original_inputs.write() {
+            saved.remove(id);
+        }
+        self.persist();
     }
+}
+
+fn recover_unfinished_steers(
+    pending: &PendingMessages,
+    store: &SessionStore,
+    backend: &CodexCliBackend,
+) {
+    pending.prune_completed();
+    for candidate in pending.recovery_candidates() {
+        let Some(_target_turn) = candidate.turn_id.as_deref() else {
+            if candidate.status == "steering" {
+                // Delivery cannot have started: the target is recorded before RPC.
+                pending.finish(
+                    &candidate.id,
+                    "failed",
+                    Some("Steer was not submitted before Bridge restarted".into()),
+                );
+            }
+            continue;
+        };
+        let active = match store.active_turn_id(&candidate.thread_id) {
+            Ok(active) => active,
+            Err(_) => continue,
+        };
+        // The original turn may still consume an accepted Steer. Never replay
+        // into a live turn based only on the absence of a rollout item.
+        if active.is_some() || !app_server_thread_idle(backend, &candidate.thread_id) {
+            continue;
+        }
+        let queue = match read_native_queue(backend, &candidate.thread_id) {
+            Ok(queue) => queue,
+            Err(_) => continue,
+        };
+        pending.reconcile(store, queue.clone(), Some(&candidate.thread_id));
+        if pending
+            .get(&candidate.id)
+            .is_none_or(|entry| entry.status == "applied")
+        {
+            continue;
+        }
+        if let Some(queued) = queue.iter().find(|entry| entry.id == candidate.id) {
+            if let Some(queued_id) = &queued.queued_submission_id {
+                pending.finish_queue(&candidate.id, queued_id.clone());
+            }
+            continue;
+        }
+        // Recheck the rollout and queue after a short interval. A final turn
+        // event and its user item can arrive in separate app-server updates.
+        std::thread::sleep(Duration::from_secs(2));
+        let queue = match read_native_queue(backend, &candidate.thread_id) {
+            Ok(queue) => queue,
+            Err(_) => continue,
+        };
+        pending.reconcile(store, queue.clone(), Some(&candidate.thread_id));
+        if pending
+            .get(&candidate.id)
+            .is_none_or(|entry| entry.status == "applied")
+        {
+            continue;
+        }
+        if let Some(queued) = queue.iter().find(|entry| entry.id == candidate.id) {
+            if let Some(queued_id) = &queued.queued_submission_id {
+                pending.finish_queue(&candidate.id, queued_id.clone());
+            }
+            continue;
+        }
+        if store
+            .active_turn_id(&candidate.thread_id)
+            .ok()
+            .flatten()
+            .is_some()
+            || !app_server_thread_idle(backend, &candidate.thread_id)
+        {
+            continue;
+        }
+        // turn/steer has no downstream idempotency key. Absence from the
+        // rollout does not prove that app-server never consumed this input.
+        pending.finish(
+            &candidate.id,
+            "failed",
+            Some(
+                "Target turn ended without a confirmed Steer. Withdraw to restore the draft."
+                    .into(),
+            ),
+        );
+    }
+}
+
+fn app_server_thread_idle(backend: &CodexCliBackend, thread_id: &str) -> bool {
+    let Ok(result) = backend.app_server_rpc(
+        "thread/read",
+        json!({"threadId": thread_id, "includeTurns": false}),
+    ) else {
+        return false;
+    };
+    let status = result
+        .pointer("/thread/status")
+        .or_else(|| result.get("status"));
+    status
+        .and_then(Value::as_str)
+        .is_some_and(|value| value != "active")
+        || status
+            .and_then(|value| value.get("type"))
+            .and_then(Value::as_str)
+            .is_some_and(|value| value != "active")
 }
 
 fn read_codex_queue(codex_home: &Path) -> Vec<PendingMessage> {
@@ -1196,9 +1704,42 @@ fn read_codex_queue(codex_home: &Path) -> Vec<PendingMessage> {
                 after_message_index: -1,
                 turn_id: None,
                 error: None,
+                completed_at_ms: 0,
+                submitted_at_ms: 0,
             })
         })
         .collect()
+}
+
+fn queued_messages_ahead(
+    backend: &CodexCliBackend,
+    thread_id: &str,
+    queue_id: &str,
+) -> Option<usize> {
+    let mut cursor = None::<String>;
+    let mut seen = HashSet::new();
+    let mut ahead = 0;
+    loop {
+        let page = backend
+            .app_server_rpc(
+                "thread/queue/list",
+                json!({
+                    "threadId": thread_id, "cursor": cursor, "limit": 100,
+                }),
+            )
+            .ok()?;
+        for entry in page["data"].as_array()? {
+            if entry["id"].as_str()? == queue_id {
+                return Some(ahead);
+            }
+            ahead += 1;
+        }
+        let next = page["nextCursor"].as_str()?;
+        if next.is_empty() || !seen.insert(next.to_owned()) {
+            return None;
+        }
+        cursor = Some(next.to_owned());
+    }
 }
 
 fn read_native_queue(
@@ -1244,6 +1785,8 @@ fn read_native_queue(
                 turn_id: None,
                 after_message_index: -1,
                 error: None,
+                completed_at_ms: 0,
+                submitted_at_ms: 0,
             });
         }
         cursor = result
@@ -1254,6 +1797,104 @@ fn read_native_queue(
             return Ok(queued);
         }
     }
+}
+
+fn native_queued_input(
+    write_backend: &CodexCliBackend,
+    thread_id: &str,
+    queued_submission_id: &str,
+) -> Result<Option<Value>, BackendFailure> {
+    let mut cursor = None;
+    loop {
+        let result = write_backend.app_server_rpc(
+            "thread/queue/list",
+            json!({"threadId": thread_id, "cursor": cursor, "limit": 100}),
+        )?;
+        if let Some(input) = result
+            .get("data")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|submission| {
+                submission.get("id").and_then(Value::as_str) == Some(queued_submission_id)
+            })
+            .and_then(|submission| submission.get("input"))
+        {
+            return Ok(Some(input.clone()));
+        }
+        cursor = result
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if cursor.is_none() {
+            return Ok(None);
+        }
+    }
+}
+
+fn restore_queued_input(
+    codex_home: &Path,
+    input: &Value,
+) -> Option<(String, Vec<ComposerAttachment>)> {
+    let mut text = Vec::new();
+    let mut attachments = Vec::new();
+    for item in input.as_array()? {
+        match item.get("type")?.as_str()? {
+            "text" => {
+                let value = item.get("text")?.as_str()?;
+                let value = value.strip_prefix(delegation::TASK_NOTICE).unwrap_or(value);
+                let delegated = delegation::parse(value);
+                let value = delegated.as_ref().map_or(value, |(_, text)| text.as_str());
+                if let Some(wrapper) = pasted_text::parse_wrapper(value) {
+                    text.push(wrapper.request.to_owned());
+                    for path in wrapper.paths {
+                        let safe = pasted_text::authorized_path(codex_home, path)?;
+                        let directory = safe.parent()?.file_name()?.to_str()?;
+                        if let Some(id) = directory.strip_prefix("bridge-upload-") {
+                            attachments.push(ComposerAttachment::File {
+                                id: id.to_owned(),
+                                name: safe.file_name()?.to_str()?.to_owned(),
+                            });
+                        } else if let Some(id) = directory.strip_prefix("bridge-") {
+                            let value = fs::read_to_string(&safe).ok()?;
+                            if value.len() > pasted_text::MAX_PASTED_TEXT_BYTES {
+                                return None;
+                            }
+                            attachments.push(ComposerAttachment::PastedText {
+                                id: id.to_owned(),
+                                text: value,
+                            });
+                        } else {
+                            return None;
+                        }
+                    }
+                } else {
+                    text.push(value.to_owned());
+                }
+            }
+            "localImage" => {
+                let path = Path::new(item.get("path")?.as_str()?);
+                let id = path.parent()?.file_name()?.to_str()?.strip_prefix("bridge-upload-")?;
+                if pasted_text::image_path(codex_home, id).ok()? != path {
+                    return None;
+                }
+                attachments.push(ComposerAttachment::UploadedImage { id: id.to_owned() });
+            }
+            "image" => {
+                let url = item.get("url")?.as_str()?;
+                if !url.starts_with("data:image/") || url.len() > MAX_ATTACHMENT_URL_BYTES {
+                    return None;
+                }
+                attachments.push(ComposerAttachment::Image {
+                    url: url.to_owned(),
+                    name: None,
+                });
+            }
+            "skill" => {}
+            _ => return None,
+        }
+    }
+    Some((text.join("\n"), attachments))
 }
 
 fn add_native_queue_without_start(
@@ -1300,11 +1941,20 @@ fn delete_native_queue(
 }
 
 fn queue_input_text(input: &Value) -> Option<String> {
+    let mut source = None;
     let mut parts = Vec::new();
     for item in input.as_array()? {
         match item.get("type").and_then(Value::as_str) {
             Some("text") => {
                 if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    let text = text.strip_prefix(delegation::TASK_NOTICE).unwrap_or(text);
+                    let delegated = delegation::parse(text);
+                    let text = if let Some((id, body)) = &delegated {
+                        source = Some(*id);
+                        body.as_str()
+                    } else {
+                        text
+                    };
                     if let Some(wrapper) = pasted_text::parse_wrapper(text) {
                         if !wrapper.request.trim().is_empty() {
                             parts.push(wrapper.request.trim().to_owned());
@@ -1316,7 +1966,7 @@ fn queue_input_text(input: &Value) -> Option<String> {
                                 "[Pasted text attachment]".to_owned()
                             }
                         }));
-                    } else {
+                    } else if !text.is_empty() {
                         parts.push(text.to_owned());
                     }
                 }
@@ -1327,10 +1977,13 @@ fn queue_input_text(input: &Value) -> Option<String> {
         }
     }
     let text = parts.join("\n");
-    (!text.is_empty()).then_some(text)
+    (!text.is_empty()).then(|| match source {
+        Some(id) => delegation::envelope(id, &text),
+        None => text,
+    })
 }
 
-fn composer_input(text: &str, attachments: &[ComposerAttachment]) -> Result<Vec<Value>, Response> {
+fn composer_input(codex_home: &Path, text: &str, attachments: &[ComposerAttachment]) -> Result<Vec<Value>, Response> {
     if text.trim().is_empty() && attachments.is_empty() {
         return Err(Response::error(
             "invalid_request",
@@ -1349,7 +2002,7 @@ fn composer_input(text: &str, attachments: &[ComposerAttachment]) -> Result<Vec<
                 url.len()
             }
             ComposerAttachment::PastedText { text, .. } => text.len(),
-            ComposerAttachment::File { .. } => 0,
+            ComposerAttachment::File { .. } | ComposerAttachment::UploadedImage { .. } => 0,
         })
     });
     if total_bytes > MAX_ATTACHMENT_TOTAL_BYTES {
@@ -1391,6 +2044,13 @@ fn composer_input(text: &str, attachments: &[ComposerAttachment]) -> Result<Vec<
                 && !payload.is_empty()
         };
         let (kind, url, valid_prefix) = match attachment {
+            ComposerAttachment::UploadedImage { id } => {
+                let path = pasted_text::image_path(codex_home, id).map_err(|_| {
+                    Response::error("invalid_attachment", "Image missing or invalid. Please attach it again.")
+                })?;
+                input.push(json!({"type":"localImage", "path":path}));
+                continue;
+            }
             ComposerAttachment::Image { url, .. } => (
                 "image",
                 url,
@@ -1411,15 +2071,30 @@ fn composer_input(text: &str, attachments: &[ComposerAttachment]) -> Result<Vec<
     Ok(input)
 }
 
+fn add_task_notice(input: &mut [Value]) {
+    if let Some(text) = input.iter_mut().find(|part| part["type"] == "text") {
+        if let Some(body) = text["text"].as_str() {
+            text["text"] = json!(format!("{}{body}", delegation::TASK_NOTICE));
+        }
+    }
+}
+
 fn prepared_composer_input(
     codex_home: &Path,
     text: &str,
     attachments: &[ComposerAttachment],
+    origin: &MessageOrigin,
 ) -> Result<Vec<Value>, Response> {
-    composer_input(text, attachments)?;
+    let mut input = composer_input(codex_home, text, attachments)?;
     let wrapped = pasted_text::materialize(codex_home, text, attachments)
         .map_err(|error| Response::error("invalid_attachment", format!("{error:#}")))?;
-    composer_input(&wrapped, attachments)
+    let body = origin.input_for(&wrapped);
+    if !text.trim().is_empty() {
+        input[0]["text"] = json!(body);
+    } else if !body.trim().is_empty() {
+        input.insert(0, json!({"type":"text","text":body,"text_elements":[]}));
+    }
+    Ok(input)
 }
 
 fn composer_skill_inputs(text: &str, skills_list: &Value) -> Vec<Value> {
@@ -1470,7 +2145,7 @@ fn pending_input_summary(text: &str, attachments: &[ComposerAttachment]) -> Stri
     }
     for attachment in attachments {
         parts.push(match attachment {
-            ComposerAttachment::Image { .. } => "[Image attachment]".to_owned(),
+            ComposerAttachment::Image { .. } | ComposerAttachment::UploadedImage { .. } => "[Image attachment]".to_owned(),
             ComposerAttachment::Audio { .. } => "[Audio attachment]".to_owned(),
             ComposerAttachment::PastedText { .. } => "[Pasted text attachment]".to_owned(),
             ComposerAttachment::File { .. } => "[File attachment]".to_owned(),
@@ -1509,6 +2184,29 @@ fn queue_payload_text(payload: &str) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+// Rollout wraps file references in the text before inline images. Only
+// compare the trailing attachment labels as a multiset, never reorder prose.
+fn same_pending_input(left: &str, right: &str) -> bool {
+    fn split_summary(text: &str) -> (&str, [usize; 4]) {
+        let mut counts = [0; 4];
+        let mut body = text;
+        loop {
+            let (rest, label) = body.rsplit_once('\n').unwrap_or(("", body));
+            let index = match label {
+                "[File attachment]" => 0,
+                "[Pasted text attachment]" => 1,
+                "[Image attachment]" => 2,
+                "[Audio attachment]" => 3,
+                _ => break,
+            };
+            counts[index] += 1;
+            body = rest;
+        }
+        (body, counts)
+    }
+    left == right || split_summary(left) == split_summary(right)
+}
+
 fn pending_message_landed(
     entry: &PendingMessage,
     messages: &[ThreadMessage],
@@ -1532,7 +2230,7 @@ fn pending_message_landed(
         })
         .any(|(message_index, text)| {
             let key = (entry.thread_id.clone(), message_index, text.clone());
-            text == entry.text && landed.insert(key)
+            same_pending_input(&text, &entry.text) && landed.insert(key)
         })
 }
 
@@ -1561,7 +2259,7 @@ fn accepted_steer_landed_in_turn(
             return true;
         }
         thread_message_input_summary(message).is_some_and(|text| {
-            text == entry.text && landed.insert((entry.thread_id.clone(), *index, text))
+            same_pending_input(&text, &entry.text) && landed.insert((entry.thread_id.clone(), *index, text))
         })
     })
 }
@@ -1572,7 +2270,7 @@ fn accepted_steer_superseded(
     message_start: usize,
 ) -> bool {
     entry.action == "steer"
-        && entry.status == "accepted"
+        && matches!(entry.status.as_str(), "accepted" | "delivery_unconfirmed")
         && entry.turn_id.is_some()
         && messages.iter().enumerate().any(|(offset, message)| {
             (message_start + offset) as i64 > entry.after_message_index
@@ -1590,6 +2288,9 @@ fn thread_message_input_summary(message: &ThreadMessage) -> Option<String> {
             |content| match content.get("type").and_then(Value::as_str) {
                 Some("input_text" | "text") => {
                     content.get("text").and_then(Value::as_str).map(|text| {
+                        if let Some(source) = &message.origin.source_thread_id {
+                            return delegation::envelope(source, text);
+                        }
                         if let Some(wrapper) = pasted_text::parse_wrapper(text) {
                             let mut parts = Vec::new();
                             if !wrapper.request.trim().is_empty() {
@@ -1936,6 +2637,22 @@ fn resolve_args(args: Args) -> Result<RuntimeArgs> {
     } else {
         None
     };
+    let whiskey = if config.services.whiskey.enabled.unwrap_or(false) {
+        if !cfg!(feature = "whiskey") {
+            bail!("services.whiskey.enabled requires codex-bridge to be built with --features whiskey");
+        }
+        let listen = config
+            .services
+            .whiskey
+            .listen
+            .unwrap_or_else(|| "127.0.0.1:18793".parse().expect("valid Whiskey address"));
+        if !listen.ip().is_loopback() {
+            bail!("services.whiskey.listen must use a loopback address");
+        }
+        Some(WhiskeyRuntimeConfig { listen })
+    } else {
+        None
+    };
 
     Ok(RuntimeArgs {
         mode,
@@ -1983,6 +2700,7 @@ fn resolve_args(args: Args) -> Result<RuntimeArgs> {
         },
         web_ui_public_origin,
         web_ui_visible_directories,
+        telegram_session_sync: config.services.telegram_session_sync,
         manage_app_server,
         desktop_interposition,
         ws_bridge_listen: config.services.ws_bridge_listen.unwrap_or_else(|| {
@@ -1993,6 +2711,7 @@ fn resolve_args(args: Args) -> Result<RuntimeArgs> {
         ws_bridge_bin: config.services.ws_bridge_bin.map(expand_home_path),
         app_server_environment: config.services.app_server_environment.unwrap_or_default(),
         whisper,
+        whiskey,
     })
 }
 
@@ -3399,7 +4118,33 @@ async fn main() -> Result<()> {
             .map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?,
     );
     let selected_thread = Arc::new(RwLock::new(None));
-    let pending_messages = Arc::new(PendingMessages::default());
+    let pending_messages = Arc::new(PendingMessages::load(
+        session_store.home().join("bridge/pending-messages.json"),
+    )?);
+    let async_question_dismissals = Arc::new(AsyncQuestionDismissals::load(
+        session_store
+            .home()
+            .join("bridge/async-question-dismissals.json"),
+    )?);
+    let unified_agent = match unified_agent::UnifiedAgent::new() {
+        Ok(agent) => Some(Arc::new(agent)),
+        Err(error) => {
+            eprintln!("unified agent preview unavailable: {error:#}");
+            None
+        }
+    };
+    if let Some((id, workdir)) = unified_agent
+        .as_ref()
+        .and_then(|agent| agent.existing_thread())
+    {
+        session_store.register_ephemeral_thread(
+            id,
+            workdir,
+            Some("Unified agent (preview)".into()),
+            0,
+            true,
+        );
+    }
     let app_server_tools = Arc::new(AppServerToolCache::default());
     let app_server_projects = Arc::new(AppServerProjectCache::default());
     let session_run_states = Arc::new(SessionRunStates::default());
@@ -3445,6 +4190,22 @@ async fn main() -> Result<()> {
         .with_context(|| format!("failed to secure {}", socket_path.display()))?;
     let _socket_guard = SocketGuard::new(&socket_path)?;
 
+    let audio_backend_path = socket_path.with_file_name("audio-backend");
+    let default_audio_backend = if args.whiskey.is_some() {
+        "whiskey_asr"
+    } else if args.whisper.is_some() {
+        "whisper_cpp"
+    } else {
+        "auto"
+    };
+    let saved_audio_backend = fs::read_to_string(&audio_backend_path).unwrap_or_default();
+    let selected_audio_backend = match saved_audio_backend.trim() {
+        "whiskey_asr" if args.whiskey.is_some() => "whiskey_asr",
+        "whisper_cpp" if args.whisper.is_some() => "whisper_cpp",
+        "auto" => "auto",
+        _ => default_audio_backend,
+    };
+    let audio_backend = Arc::new(RwLock::new(selected_audio_backend.to_owned()));
     let socket_path = Arc::new(socket_path);
     let expected_desktop_ws_url = args
         .desktop_interposition
@@ -3460,6 +4221,10 @@ async fn main() -> Result<()> {
         }
     })));
     let bridge_state = BridgeState {
+        dispatches: Arc::new(ActiveDispatches {
+            accepting: AtomicBool::new(true),
+            ..ActiveDispatches::default()
+        }),
         socket_path: Arc::clone(&socket_path),
         session_store: Arc::clone(&session_store),
         projectless_workspace_root: Arc::new(projectless_workspace_root),
@@ -3467,6 +4232,8 @@ async fn main() -> Result<()> {
         host_executor,
         selected_thread,
         pending_messages,
+        async_question_dismissals,
+        unified_agent,
         app_server_tools,
         app_server_projects,
         thread_create_jobs: Arc::new(ThreadCreateJobs::default()),
@@ -3482,11 +4249,32 @@ async fn main() -> Result<()> {
         managed_app_server_control,
         ws_bridge_status,
         whisper: args.whisper.clone(),
+        whiskey: args.whiskey.clone(),
+        audio_backend,
+        audio_backend_path,
         whisper_needed,
         whisper_status,
         codex_gui_status: Arc::clone(&codex_gui_status),
         server_capabilities,
         performance: Arc::new(PerformanceLog::default()),
+    };
+    let steer_recovery = {
+        let pending = Arc::clone(&bridge_state.pending_messages);
+        let store = Arc::clone(&bridge_state.session_store);
+        let backend = Arc::clone(&bridge_state.write_backend);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(20));
+            loop {
+                interval.tick().await;
+                let pending = Arc::clone(&pending);
+                let store = Arc::clone(&store);
+                let backend = Arc::clone(&backend);
+                let _ = tokio::task::spawn_blocking(move || {
+                    recover_unfinished_steers(&pending, &store, &backend);
+                })
+                .await;
+            }
+        })
     };
     let codex_gui_monitor = spawn_codex_gui_monitor(codex_gui_status, expected_desktop_ws_url);
     let capability_monitor = spawn_capability_monitor(bridge_state.clone());
@@ -3498,6 +4286,66 @@ async fn main() -> Result<()> {
         session_run_states,
         args.app_server_thread_cache,
     );
+    let unified_agent_task = bridge_state.unified_agent.as_ref().and_then(|agent| {
+        let mut events = write_backend.subscribe_app_server_events()?;
+        let agent = Arc::clone(agent);
+        let backend = Arc::clone(&write_backend);
+        let store = Arc::clone(&session_store);
+        Some(tokio::spawn(async move {
+            let mut flush = tokio::time::interval(Duration::from_secs(3 * 60 * 60));
+            flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut notify = tokio::time::interval(Duration::from_secs(60));
+            notify.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    event = events.recv() => match event {
+                        Ok(event) => {
+                            if let Err(error) = agent.ingest(&event) {
+                                eprintln!("unified agent inbox write failed: {error:#}");
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                    _ = flush.tick() => {
+                        let delivery_agent = Arc::clone(&agent);
+                        let backend = Arc::clone(&backend);
+                        let store = Arc::clone(&store);
+                        match tokio::task::spawn_blocking(move || delivery_agent.deliver(&backend, &store)).await {
+                            Ok(Ok(_)) => {},
+                            Ok(Err(error)) => eprintln!("unified agent delivery failed: {error:#}"),
+                            Err(error) => eprintln!("unified agent worker failed: {error}"),
+                        }
+                    }
+                    _ = notify.tick() => {
+                        let agent = Arc::clone(&agent);
+                        match tokio::task::spawn_blocking(move || agent.deliver_notification()).await {
+                            Ok(Ok(_)) => {},
+                            Ok(Err(error)) => eprintln!("unified agent notification delivery failed: {error:#}"),
+                            Err(error) => eprintln!("unified agent notification worker failed: {error}"),
+                        }
+                    }
+                }
+            }
+        }))
+    });
+    let telegram_sync_task = args.telegram_session_sync.then(|| {
+        telegram_sync::spawn(
+            session_store.home().to_owned(),
+            write_backend.subscribe_app_server_events(),
+            bridge_state.unified_agent.clone(),
+            args.web_ui_public_origin
+                .iter()
+                .filter_map(|s| reqwest::Url::parse(s).ok())
+                .find(|u| u.scheme() == "https"),
+        )
+    });
+    let telegram_bot_task = bridge_state.unified_agent.as_ref().map(|agent| {
+        let agent = Arc::clone(agent);
+        let backend = Arc::clone(&write_backend);
+        let store = Arc::clone(&session_store);
+        tokio::spawn(agent.run_telegram_bot(backend, store))
+    });
     let project_monitor = spawn_project_monitor(bridge_state.clone());
 
     println!("codex-bridge listening on {}", socket_path.display());
@@ -3602,8 +4450,20 @@ async fn main() -> Result<()> {
         }
     }
 
+    bridge_state.dispatches.drain().await;
+    bridge_state.pending_messages.persist();
     if let Some(web_task) = web_task {
         web_task.abort();
+    }
+    steer_recovery.abort();
+    if let Some(task) = unified_agent_task {
+        task.abort();
+    }
+    if let Some(task) = telegram_sync_task {
+        task.abort();
+    }
+    if let Some(task) = telegram_bot_task {
+        task.abort();
     }
     if let Some(hot_cache_task) = hot_cache_task {
         hot_cache_task.abort();
@@ -3877,6 +4737,44 @@ fn thread_result_is_active(result: &Value) -> bool {
             == Some("active")
 }
 
+fn send_current_turn_snapshot(
+    session_store: &SessionStore,
+    write_backend: &CodexCliBackend,
+    thread_id: &str,
+    started_turn_id: Option<&str>,
+) -> Value {
+    let Ok(thread) = write_backend.app_server_rpc(
+        "thread/read",
+        json!({"threadId": thread_id, "includeTurns": false}),
+    ) else {
+        return json!({"state": "unknown"});
+    };
+    if !thread_result_is_active(&thread) {
+        return json!({"state": "idle"});
+    }
+    let activity = session_store.thread_activity(thread_id).ok().flatten();
+    let elapsed_seconds = activity
+        .as_ref()
+        .filter(|activity| {
+            started_turn_id
+                .is_none_or(|turn_id| activity.active_turn_id.as_deref() == Some(turn_id))
+        })
+        .and_then(|activity| activity.active_turn_started_at_ms)
+        .and_then(|started_at_ms| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|now| u64::try_from(now.as_millis()).ok())
+                .map(|now_ms| now_ms.saturating_sub(started_at_ms) / 1000)
+        })
+        .or_else(|| started_turn_id.map(|_| 0));
+    json!({
+        "state": "running",
+        "turn_id": started_turn_id.or_else(|| activity.as_ref().and_then(|activity| activity.active_turn_id.as_deref())),
+        "elapsed_seconds": elapsed_seconds,
+    })
+}
+
 async fn prepare_socket_path(path: &Path, secure_existing_parent: bool) -> Result<()> {
     let parent = path
         .parent()
@@ -4054,9 +4952,26 @@ async fn handle_connection(stream: UnixStream, state: BridgeState) -> Result<()>
         Response::error("request_too_large", "request exceeds 1 MiB")
     } else {
         match serde_json::from_str::<Request>(&line) {
-            Ok(request) => tokio::task::spawn_blocking(move || dispatch(request, &state))
+            Ok(Request::DraftSave { .. } | Request::DraftSend { .. }) => {
+                Response::error("web_only", "Composer drafts are managed from the Web UI")
+            }
+            Ok(Request::Send { ref origin, .. } | Request::Steer { ref origin, .. })
+                if !origin.source_thread_id.as_deref().is_some_and(delegation::valid_id) =>
+            {
+                Response::error("source_thread_required", "control socket messages require a valid source_thread_id")
+            }
+            Ok(request) => match state.dispatches.start() {
+                Some(guard) => tokio::task::spawn_blocking(move || {
+                    let _guard = guard;
+                    dispatch(request, &state)
+                })
                 .await
                 .context("bridge worker failed")?,
+                None => Response::error(
+                    "shutting_down",
+                    "Bridge is restarting; retry with the same submission ID",
+                ),
+            },
             Err(error) => Response::error("invalid_request", error.to_string()),
         }
     };
@@ -4100,10 +5015,19 @@ fn web_router(state: WebState) -> Router {
         .route("/api/passkeys/login/start", post(web_passkey_login_start))
         .route("/api/passkeys/login/finish", post(web_passkey_login_finish))
         .route("/api/passkeys/remove", post(web_passkey_remove))
+        .route("/api/attachment-thumbnail", get(web_attachment_thumbnail))
         .route("/api/file-ticket", post(web_file_ticket))
         .route("/api/file", get(web_file_download))
         .route("/api/file-preview", post(web_file_preview))
-        .route("/api/attachment-upload", post(web_attachment_upload))
+        .route(
+            "/api/attachment-upload",
+            post(web_attachment_upload)
+                .head(web_attachment_upload)
+                .merge(
+                    axum::routing::put(web_attachment_upload)
+                        .layer(DefaultBodyLimit::max(pasted_text::UPLOAD_CHUNK_BYTES)),
+                ),
+        )
         .route("/api/file-preview-content", get(web_file_preview_content))
         .route("/api/command", post(web_command))
         .route("/api/events", get(web_events))
@@ -4603,6 +5527,7 @@ async fn web_file_download(
         )
             .into_response();
     };
+    let inline_video = query.inline_video;
     let result = tokio::task::spawn_blocking(move || {
         let (path, filename, _) =
             resolve_workspace_download(&ticket.workspace, ticket.path.to_string_lossy().as_ref())?;
@@ -4616,10 +5541,21 @@ async fn web_file_download(
         if metadata.len() >= MAX_DOWNLOAD_BYTES {
             return Err(FileDownloadFailure::TooLarge);
         }
-        Ok((file, filename, metadata.len()))
+        let version = format!(
+            "\"{:x}-{:x}-{:x}-{:x}-{:x}-{:x}\"",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.len(),
+            metadata.mtime(),
+            metadata.mtime_nsec(),
+            metadata.ctime_nsec()
+        );
+        let video =
+            inline_video && filename.to_ascii_lowercase().ends_with(".mp4") && file_is_mp4(&file);
+        Ok((file, filename, metadata.len(), version, video))
     })
     .await;
-    let (file, filename, size) = match result {
+    let (file, filename, size, version, video) = match result {
         Ok(Ok(download)) => download,
         Ok(Err(FileDownloadFailure::ThreadNotFound | FileDownloadFailure::FileNotFound)) => {
             return (StatusCode::NOT_FOUND, "file not found").into_response();
@@ -4634,7 +5570,7 @@ async fn web_file_download(
         Ok(Err(FileDownloadFailure::TooLarge)) => {
             return (
                 StatusCode::PAYLOAD_TOO_LARGE,
-                "file must be smaller than 33 MiB",
+                "file must be smaller than 512 MiB",
             )
                 .into_response();
         }
@@ -4646,9 +5582,43 @@ async fn web_file_download(
                 .into_response();
         }
     };
+    if inline_video && !video {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "file is not an MP4 video",
+        )
+            .into_response();
+    }
+    let requested_range = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok());
+    let if_range_matches = headers
+        .get(header::IF_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .is_none_or(|value| value == version);
+    let range = if if_range_matches {
+        requested_range.and_then(|value| parse_download_range(value, size))
+    } else {
+        None
+    };
+    if requested_range.is_some() && if_range_matches && range.is_none() {
+        let mut response = (StatusCode::RANGE_NOT_SATISFIABLE, "invalid range").into_response();
+        response.headers_mut().insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes */{size}")).expect("valid range"),
+        );
+        return response;
+    }
+    let (start, end) = range.unwrap_or((0, size.saturating_sub(1)));
+    let remaining = end - start + 1;
     let (tx, rx) = mpsc::channel::<std::io::Result<Bytes>>(4);
     tokio::task::spawn_blocking(move || {
-        let mut file = file.take(size);
+        let mut file = file;
+        if let Err(error) = file.seek(SeekFrom::Start(start)) {
+            let _ = tx.blocking_send(Err(error));
+            return;
+        }
+        let mut file = file.take(remaining);
         let mut chunk = [0_u8; 64 * 1024];
         loop {
             match file.read(&mut chunk) {
@@ -4672,18 +5642,39 @@ async fn web_file_download(
         rx.recv().await.map(|chunk| (chunk, rx))
     });
     let mut response = Body::from_stream(stream).into_response();
+    if requested_range.is_some() && if_range_matches {
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+        response.headers_mut().insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes {start}-{end}/{size}")).expect("valid range"),
+        );
+    }
+    response
+        .headers_mut()
+        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    response.headers_mut().insert(
+        header::ETAG,
+        HeaderValue::from_str(&version).expect("valid version"),
+    );
     response.headers_mut().insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static("application/octet-stream"),
+        HeaderValue::from_static(if video {
+            "video/mp4"
+        } else {
+            "application/octet-stream"
+        }),
     );
     response.headers_mut().insert(
         header::CONTENT_LENGTH,
-        HeaderValue::from_str(&size.to_string()).expect("valid file size"),
+        HeaderValue::from_str(&remaining.to_string()).expect("valid file size"),
     );
     response.headers_mut().insert(
         header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
-            .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"download\"")),
+        if video {
+            HeaderValue::from_static("inline")
+        } else {
+            download_content_disposition(&filename)
+        },
     );
     response.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -4698,6 +5689,46 @@ async fn web_file_download(
         HeaderValue::from_static("no-referrer"),
     );
     response
+}
+
+fn parse_download_range(value: &str, size: u64) -> Option<(u64, u64)> {
+    let range = value.strip_prefix("bytes=")?;
+    let (start, end) = range.split_once('-')?;
+    if start.is_empty() || range.contains(',') || size == 0 {
+        return None;
+    }
+    let start = start.parse::<u64>().ok()?;
+    if start >= size {
+        return None;
+    }
+    let end = if end.is_empty() {
+        size - 1
+    } else {
+        end.parse::<u64>().ok()?.min(size - 1)
+    };
+    (end >= start).then_some((start, end))
+}
+
+#[cfg(test)]
+mod download_range_tests {
+    use super::parse_download_range;
+
+    #[test]
+    fn accepts_single_in_bounds_open_and_bounded_ranges() {
+        assert_eq!(parse_download_range("bytes=40-", 100), Some((40, 99)));
+        assert_eq!(parse_download_range("bytes=99-", 100), Some((99, 99)));
+        assert_eq!(parse_download_range("bytes=0-1", 100), Some((0, 1)));
+        assert_eq!(parse_download_range("bytes=90-200", 100), Some((90, 99)));
+        for value in [
+            "bytes=100-",
+            "bytes=-10",
+            "bytes=2-1",
+            "bytes=1-,2-",
+            "items=1-",
+        ] {
+            assert_eq!(parse_download_range(value, 100), None);
+        }
+    }
 }
 
 async fn web_file_preview_content(
@@ -4722,12 +5753,24 @@ async fn web_file_preview_content(
             .into_response();
     };
     let write_backend = Arc::clone(&state.bridge.write_backend);
+    let thumbnail = query.thumbnail;
     let result = tokio::task::spawn_blocking(move || {
-        read_workspace_preview_with(
+        let preview = read_workspace_preview_with(
             &ticket.workspace,
             ticket.path.to_string_lossy().as_ref(),
             |path| read_file_bytes(&write_backend, path),
-        )
+        )?;
+        if thumbnail && preview.kind == "image" {
+            let bytes = encode_image_thumbnail(&preview.bytes)
+                .map_err(|_| FileDownloadFailure::ReadFailed)?;
+            Ok(WorkspacePreview {
+                mime_type: "image/png".to_owned(),
+                bytes,
+                ..preview
+            })
+        } else {
+            Ok(preview)
+        }
     })
     .await;
     let preview = match result {
@@ -4839,7 +5882,7 @@ async fn web_file_ticket(
         Ok(Err(FileDownloadFailure::TooLarge)) => {
             return (
                 StatusCode::PAYLOAD_TOO_LARGE,
-                "file must be smaller than 33 MiB",
+                "file must be smaller than 512 MiB",
             )
                 .into_response()
         }
@@ -4893,15 +5936,70 @@ async fn web_file_preview(
     let write_backend = Arc::clone(&state.bridge.write_backend);
     let app_server_tools = Arc::clone(&state.bridge.app_server_tools);
     let visible_directories = Arc::clone(&state.visible_directories);
-    let resolved = tokio::task::spawn_blocking(move || {
-        let thread = store
-            .find_thread(&request.thread_id)
+    let session_agents = request.session_agents || request.instruction_action.is_some();
+    let live_cwd = if session_agents && write_backend.app_server_socket().is_some() {
+        let backend = Arc::clone(&write_backend);
+        let id = request.thread_id.clone();
+        match tokio::task::spawn_blocking(move || {
+            let thread = backend
+                .app_server_rpc(
+                    "thread/read",
+                    json!({"threadId": id, "includeTurns": false}),
+                )
+                .ok()?;
+            thread.pointer("/thread/cwd")?.as_str().map(PathBuf::from)
+        })
+        .await
+        {
+            Ok(Some(cwd)) if cwd.is_absolute() => Some(cwd),
+            _ => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Session workdir unavailable",
+                )
+                    .into_response()
+            }
+        }
+    } else {
+        None
+    };
+    let thread_store = Arc::clone(&store);
+    let thread_id = request.thread_id.clone();
+    let resolve_cwd = move || match live_cwd {
+        Some(cwd) => Ok(cwd),
+        None => thread_store
+            .find_thread(&thread_id)
             .map_err(|_| FileDownloadFailure::ThreadNotFound)?
-            .ok_or(FileDownloadFailure::ThreadNotFound)?;
-        match read_workspace_preview_with(&thread.cwd, &request.path, |path| {
+            .map(|thread| thread.cwd)
+            .ok_or(FileDownloadFailure::ThreadNotFound),
+    };
+    if request.instruction_action == Some(InstructionAction::List) {
+        return match tokio::task::spawn_blocking(move || instruction_files(&resolve_cwd()?)).await {
+            Ok(Ok(files)) => (
+                [(header::CACHE_CONTROL, "private, no-store")],
+                Json(json!({ "files": files })),
+            )
+                .into_response(),
+            _ => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Cannot inspect the session workdir",
+            )
+                .into_response(),
+        };
+    }
+    let resolved = tokio::task::spawn_blocking(move || {
+        let cwd = resolve_cwd()?;
+        if session_agents {
+            let selected = (request.instruction_action == Some(InstructionAction::Open))
+                .then_some(request.path.as_str());
+            let preview =
+                read_session_agents(&cwd, selected, |path| read_file_bytes(&write_backend, path))?;
+            return Ok((cwd, preview));
+        }
+        match read_workspace_preview_with(&cwd, &request.path, |path| {
             read_file_bytes(&write_backend, path)
         }) {
-            Ok(preview) => Ok((thread.cwd, preview)),
+            Ok(preview) => Ok((cwd, preview)),
             Err(FileDownloadFailure::OutsideWorkspace) => {
                 if let Some(root) = configured_visible_root(&request.path, &visible_directories) {
                     let preview = read_workspace_preview_with(root, &request.path, |path| {
@@ -5002,9 +6100,12 @@ async fn web_file_preview(
         Ok(Err(FileDownloadFailure::TooLarge)) => {
             return (
                 StatusCode::PAYLOAD_TOO_LARGE,
-                "file must be smaller than 33 MiB",
+                "file must be smaller than 512 MiB",
             )
                 .into_response()
+        }
+        Ok(Err(FileDownloadFailure::FileNotFound)) if session_agents => {
+            return (StatusCode::NOT_FOUND, "No AGENTS.md in the session workdir").into_response();
         }
         Ok(Err(_)) | Err(_) => return (StatusCode::NOT_FOUND, "file not found").into_response(),
     };
@@ -5016,14 +6117,25 @@ async fn web_file_preview(
         )
             .into_response();
     };
+    let can_thumbnail = preview.kind == "image"
+        && matches!(
+            preview.mime_type.as_str(),
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp"
+        );
     let response = FilePreviewResponse {
+        path: session_agents.then_some(preview.path),
         kind: preview.kind,
         name: preview.filename,
         mime_type: preview.mime_type,
         size: preview.size,
         download_url: format!("/api/file?ticket={token}"),
-        preview_url: (preview.kind == "image")
-            .then(|| format!("/api/file-preview-content?ticket={token}")),
+        preview_url: match preview.kind {
+            "image" => Some(format!("/api/file-preview-content?ticket={token}")),
+            "video" => Some(format!("/api/file?ticket={token}&inline_video=true")),
+            _ => None,
+        },
+        thumbnail_url: can_thumbnail
+            .then(|| format!("/api/file-preview-content?ticket={token}&thumbnail=true")),
         content: preview.content,
     };
     let mut response = Json(response).into_response();
@@ -5045,6 +6157,61 @@ fn tool_authorizes_image_path(tool: &ThreadToolCall, requested: &str) -> bool {
             .get("path")
             .and_then(Value::as_str)
             .is_some_and(|path| path == requested)
+}
+
+fn restore_rollout_image_output(
+    mut tool: ThreadToolCall,
+    message: &ThreadMessage,
+    displayed: &[ThreadToolCall],
+) -> ThreadToolCall {
+    if tool.name == "view_image" && tool.output.is_none() {
+        // A loop in one exec call can emit several images while the live timeline
+        // records one view_image item per iteration. Keep their recorded order.
+        let mut sources = message.tools.iter().filter(|item| item.has_image);
+        if let Some(source) = sources.next() {
+            if source.name == "view_image" && sources.next().is_none() {
+                if let Some(parts) = source.output.as_ref().and_then(Value::as_array) {
+                    let images: Vec<_> = parts
+                        .iter()
+                        .filter(|part| {
+                            part["type"] == "input_image" && part["image_url"].is_string()
+                        })
+                        .collect();
+                    let views: Vec<_> = displayed
+                        .iter()
+                        .filter(|item| item.name == "view_image")
+                        .collect();
+                    // A single wrapped call may have computed its path in JavaScript.
+                    // Without a literal path, pair it only with an unambiguous view.
+                    let single_dynamic_view = source.input.get("path").is_none()
+                        && message
+                            .tools
+                            .iter()
+                            .filter(|item| item.name == "view_image")
+                            .count()
+                            == 1;
+                    if images.len() == views.len() && (images.len() > 1 || single_dynamic_view) {
+                        if let Some(index) =
+                            views.iter().position(|item| item.call_id == tool.call_id)
+                        {
+                            tool.output = Some(json!([images[index]]));
+                            return tool;
+                        }
+                    }
+                }
+            }
+        }
+        let path = tool.input.get("path").and_then(Value::as_str);
+        if let Some(original) = message.tools.iter().find(|candidate| {
+            candidate.name == "view_image"
+                && candidate.input.get("path").and_then(Value::as_str) == path
+                && candidate.has_image
+                && candidate.output.is_some()
+        }) {
+            tool.output.clone_from(&original.output);
+        }
+    }
+    tool
 }
 
 fn displayed_tool<'a>(
@@ -5101,6 +6268,39 @@ struct WorkspacePreview {
     content: Option<String>,
 }
 
+fn encode_image_thumbnail(bytes: &[u8]) -> image::ImageResult<Vec<u8>> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode()?.thumbnail(176, 128);
+    let mut output = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut output, image::ImageFormat::Png)?;
+    Ok(output.into_inner())
+}
+
+#[cfg(test)]
+mod image_thumbnail_tests {
+    use super::encode_image_thumbnail;
+
+    #[test]
+    fn thumbnail_limits_dimensions_and_is_decodable() {
+        let image = image::DynamicImage::new_rgba8(800, 600);
+        let mut source = std::io::Cursor::new(Vec::new());
+        image
+            .write_to(&mut source, image::ImageFormat::Png)
+            .unwrap();
+        let thumbnail = encode_image_thumbnail(source.get_ref()).unwrap();
+        assert!(thumbnail.len() < source.get_ref().len());
+        let decoded = image::load_from_memory(&thumbnail).unwrap();
+        assert!(decoded.width() <= 176);
+        assert!(decoded.height() <= 128);
+        assert!((decoded.width() as i32 * 3 - decoded.height() as i32 * 4).abs() <= 2);
+    }
+}
+
 #[cfg(test)]
 fn read_workspace_preview(
     workspace: &Path,
@@ -5111,14 +6311,103 @@ fn read_workspace_preview(
     })
 }
 
+const INSTRUCTION_NAMES: &[&str] = &[
+    "AGENTS.override.md",
+    "AGENTS.md",
+    "AGENTS.local.md",
+    "CLAUDE.override.md",
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    "GEMINI.override.md",
+    "GEMINI.md",
+    "GEMINI.local.md",
+];
+
+fn instruction_files(cwd: &Path) -> std::result::Result<Vec<String>, FileDownloadFailure> {
+    if !cwd.is_absolute() {
+        return Err(FileDownloadFailure::ThreadNotFound);
+    }
+    let root = fs::canonicalize(cwd).map_err(|_| FileDownloadFailure::FileNotFound)?;
+    let entries = fs::read_dir(&root).map_err(|_| FileDownloadFailure::ReadFailed)?;
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| FileDownloadFailure::ReadFailed)?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(rank) = INSTRUCTION_NAMES
+            .iter()
+            .position(|candidate| name.eq_ignore_ascii_case(candidate))
+        else {
+            continue;
+        };
+        if fs::canonicalize(entry.path())
+            .is_ok_and(|path| path.starts_with(&root) && path.is_file())
+        {
+            files.push((rank, name != INSTRUCTION_NAMES[rank], name));
+        }
+    }
+    files.sort_unstable();
+    Ok(files.into_iter().map(|(_, _, name)| name).collect())
+}
+
+fn read_session_agents(
+    cwd: &Path,
+    selected: Option<&str>,
+    read: impl FnOnce(&Path) -> std::result::Result<Vec<u8>, FileDownloadFailure>,
+) -> std::result::Result<WorkspacePreview, FileDownloadFailure> {
+    let files = instruction_files(cwd)?;
+    let name = match selected {
+        Some(selected) => files.iter().find(|name| name.as_str() == selected),
+        None => files.first(),
+    }
+    .ok_or(FileDownloadFailure::FileNotFound)?;
+    let root = fs::canonicalize(cwd).map_err(|_| FileDownloadFailure::FileNotFound)?;
+    let path = fs::canonicalize(root.join(name)).map_err(|_| FileDownloadFailure::FileNotFound)?;
+    if !path.starts_with(&root) {
+        return Err(FileDownloadFailure::OutsideWorkspace);
+    }
+    let mut preview = read_workspace_preview_with(
+        &root,
+        path.to_str().ok_or(FileDownloadFailure::ReadFailed)?,
+        read,
+    )?;
+    preview.filename = name.clone();
+    Ok(preview)
+}
+
 fn read_workspace_preview_with(
     workspace: &Path,
     requested: &str,
     read: impl FnOnce(&Path) -> std::result::Result<Vec<u8>, FileDownloadFailure>,
 ) -> std::result::Result<WorkspacePreview, FileDownloadFailure> {
     let (path, filename, size) = resolve_workspace_download(workspace, requested)?;
+    let mp4_name = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("mp4"));
+    if size >= MAX_PREVIEW_BYTES {
+        let video = mp4_name
+            && file_is_mp4(&File::open(&path).map_err(|_| FileDownloadFailure::ReadFailed)?);
+        return Ok(WorkspacePreview {
+            kind: if video { "video" } else { "unsupported" },
+            filename,
+            mime_type: if video {
+                "video/mp4"
+            } else if path.extension().and_then(|extension| extension.to_str()) == Some("zip") {
+                "application/zip"
+            } else {
+                "application/octet-stream"
+            }
+            .to_owned(),
+            size,
+            path,
+            bytes: Vec::new(),
+            content: None,
+        });
+    }
     let bytes = read(&path)?;
-    if bytes.len() as u64 >= MAX_DOWNLOAD_BYTES {
+    if bytes.len() as u64 >= MAX_PREVIEW_BYTES {
         return Err(FileDownloadFailure::TooLarge);
     }
     let detected = infer::get(&bytes).map(|kind| kind.mime_type());
@@ -5139,7 +6428,9 @@ fn read_workspace_preview_with(
         .ok()
         .filter(|content| !content.contains('\0'))
         .map(str::to_owned);
-    let (kind, mime_type, content) = if let Some(mime) = safe_image {
+    let (kind, mime_type, content) = if mp4_name && bytes_look_like_mp4(&bytes) {
+        ("video", "video/mp4".to_owned(), None)
+    } else if let Some(mime) = safe_image {
         ("image", mime.to_owned(), None)
     } else if let Some(content) = text {
         (
@@ -5176,6 +6467,17 @@ fn read_workspace_preview_with(
         bytes,
         content,
     })
+}
+
+fn bytes_look_like_mp4(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[4..8] == b"ftyp"
+}
+
+fn file_is_mp4(file: &File) -> bool {
+    let mut header = [0_u8; 12];
+    file.read_at(&mut header, 0)
+        .is_ok_and(|count| count == header.len())
+        && bytes_look_like_mp4(&header)
 }
 
 #[cfg(test)]
@@ -5287,6 +6589,20 @@ fn resolve_workspace_download(
         .unwrap_or("download")
         .chars()
         .map(|character| {
+            if character.is_control() {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    Ok((candidate, filename, metadata.len()))
+}
+
+fn download_content_disposition(filename: &str) -> HeaderValue {
+    let ascii = filename
+        .chars()
+        .map(|character| {
             if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_') {
                 character
             } else {
@@ -5294,7 +6610,26 @@ fn resolve_workspace_download(
             }
         })
         .collect::<String>();
-    Ok((candidate, filename, metadata.len()))
+    let fallback = if ascii.trim_matches(['.', '_']).is_empty() {
+        "download"
+    } else {
+        ascii.as_str()
+    };
+    let encoded = filename
+        .as_bytes()
+        .iter()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'.' | b'_' | b'~') {
+                (*byte as char).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect::<String>();
+    HeaderValue::from_str(&format!(
+        "attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}"
+    ))
+    .expect("download disposition contains only ASCII")
 }
 
 fn configured_visible_root<'a>(requested: &str, roots: &'a [PathBuf]) -> Option<&'a Path> {
@@ -5434,8 +6769,34 @@ fn web_asset_cache_control(query: Option<&str>) -> &'static str {
     }
 }
 
+async fn web_attachment_thumbnail(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> HttpResponse {
+    if !web_auth_allowed(&headers, state.auth.as_deref()) {
+        return basic_auth_required();
+    }
+    if !web_headers_allowed(&headers, state.port, state.secure, false, &state.public_origins) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(id) = query.get("id").cloned() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let home = state.bridge.session_store.home().to_path_buf();
+    match tokio::task::spawn_blocking(move || {
+        let path = pasted_text::image_path(&home, &id).ok()?;
+        encode_image_thumbnail(&fs::read(path).ok()?).ok()
+    }).await {
+        Ok(Some(bytes)) => ([(header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "private, max-age=300")], bytes).into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 async fn web_attachment_upload(
     State(state): State<WebState>,
+    method: axum::http::Method,
     headers: HeaderMap,
     body: Bytes,
 ) -> HttpResponse {
@@ -5451,7 +6812,44 @@ async fn web_attachment_upload(
     ) {
         return (StatusCode::FORBIDDEN, "forbidden").into_response();
     }
-    if body.is_empty() || body.len() > MAX_UPLOAD_BYTES {
+    let home = state.bridge.session_store.home();
+    let home = if headers.get("x-upload-kind").is_some_and(|kind| kind == "image") {
+        pasted_text::image_home(home)
+    } else {
+        home.to_path_buf()
+    };
+    let upload_id = match headers.get("x-upload-id") {
+        None => None,
+        Some(value) => match value
+            .to_str()
+            .ok()
+            .filter(|id| pasted_text::valid_upload_id(id))
+        {
+            Some(id) => Some(id.to_owned()),
+            None => return StatusCode::BAD_REQUEST.into_response(),
+        },
+    };
+    let probe = method == axum::http::Method::HEAD;
+    let chunked =
+        method == axum::http::Method::PUT || (probe && headers.contains_key("x-upload-size"));
+    if probe && !chunked {
+        let Some(id) = upload_id else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        return match tokio::task::spawn_blocking(move || {
+            pasted_text::upload_receipt(&home, &id)
+                .map(|receipt| receipt.map(|(name, size)| (id, name, size)))
+        })
+        .await
+        {
+            Ok(Ok(Some((id, name, size)))) => attachment_receipt_response(id, name, size),
+            Ok(Ok(None)) => {
+                (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response()
+            }
+            _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+    }
+    if !probe && (body.is_empty() || body.len() > MAX_UPLOAD_BYTES) {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
             "file must be between 1 byte and 32 MiB",
@@ -5473,17 +6871,77 @@ async fn web_attachment_upload(
     let Ok(name) = String::from_utf8(name_bytes) else {
         return (StatusCode::BAD_REQUEST, "invalid attachment name").into_response();
     };
-    let home = state.bridge.session_store.home().to_path_buf();
-    let size = body.len();
-    match tokio::task::spawn_blocking(move || pasted_text::store_upload(&home, &name, &body)).await
+    if chunked {
+        let number = |key: &str| headers.get(key)?.to_str().ok()?.parse::<usize>().ok();
+        let (Some(id), Some(total)) = (upload_id, number("x-upload-size")) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if total > MAX_UPLOAD_BYTES {
+            return (StatusCode::PAYLOAD_TOO_LARGE, "file exceeds 32 MiB").into_response();
+        }
+        let offset = number("x-upload-offset");
+        if !probe && offset.is_none() {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        return match tokio::task::spawn_blocking(move || {
+            let chunk = if probe {
+                None
+            } else {
+                offset.map(|n| (n, body.as_ref()))
+            };
+            pasted_text::upload_chunk(&home, &id, &name, total, chunk).map(
+                |(name, offset)| json!({"id": id, "name": name, "size": total, "offset": offset}),
+            )
+        })
+        .await
+        {
+            Ok(Ok(receipt)) => encoded_attachment_receipt(receipt),
+            Ok(Err(e)) => match e.to_string().as_str() {
+                "invalid chunk" => {
+                    (StatusCode::BAD_REQUEST, "invalid upload chunk").into_response()
+                }
+                "upload id conflict" | "upload offset mismatch" => {
+                    (StatusCode::CONFLICT, "upload identity or offset mismatch").into_response()
+                }
+                _ => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not store upload chunk",
+                )
+                    .into_response(),
+            },
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+    }
+    let size = body.len() as u64;
+    match tokio::task::spawn_blocking(move || {
+        pasted_text::store_upload(&home, &name, &body, upload_id)
+    })
+    .await
     {
-        Ok(Ok((id, name))) => Json(json!({"id": id, "name": name, "size": size})).into_response(),
+        Ok(Ok((id, name))) => attachment_receipt_response(id, name, size),
+        Ok(Err(e)) if e.to_string() == "upload id conflict" => StatusCode::CONFLICT.into_response(),
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "could not save attachment",
         )
             .into_response(),
     }
+}
+
+fn attachment_receipt_response(id: String, name: String, size: u64) -> HttpResponse {
+    encoded_attachment_receipt(json!({"id": id, "name": name, "size": size}))
+}
+
+fn encoded_attachment_receipt(receipt: serde_json::Value) -> HttpResponse {
+    let encoded = BASE64_STANDARD.encode(receipt.to_string());
+    (
+        [
+            ("x-upload-receipt", encoded.as_str()),
+            ("cache-control", "no-store"),
+        ],
+        Json(receipt),
+    )
+        .into_response()
 }
 
 async fn web_command(
@@ -5559,8 +7017,35 @@ async fn web_command(
         }
     };
     let bridge = state.bridge;
-    match tokio::task::spawn_blocking(move || dispatch(request, &bridge)).await {
-        Ok(response) => Json(response).into_response(),
+    let Some(guard) = bridge.dispatches.start() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(Response::error(
+                "shutting_down",
+                "Bridge is restarting; retry with the same submission ID",
+            )),
+        )
+            .into_response();
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        dispatch(request, &bridge)
+    })
+    .await
+    {
+        Ok(response) => {
+            let status = if response.ok
+                && response
+                    .result
+                    .as_ref()
+                    .is_some_and(|result| result["replayed"] == true)
+            {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
+            (status, Json(response)).into_response()
+        }
         Err(error) => {
             Json(Response::error("bridge_worker_error", error.to_string())).into_response()
         }
@@ -5590,6 +7075,21 @@ async fn web_events(
         .into_response()
 }
 
+static PENDING_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn pending_event_thread(event: &Value) -> Option<&str> {
+    if event["type"] == "bridge_pending_changed" {
+        return event["thread_id"].as_str();
+    }
+    let message = &event["message"];
+    match message["method"].as_str()? {
+        "thread/queue/changed" | "turn/started" | "turn/completed" => (),
+        "item/started" | "item/completed" if message["params"]["item"]["type"] == "userMessage" => (),
+        _ => return None,
+    }
+    message["params"]["threadId"].as_str()
+}
+
 async fn web_event_socket(socket: WebSocket, bridge: BridgeState) {
     let (mut sender, mut receiver) = socket.split();
     let backend = Arc::clone(&bridge.write_backend);
@@ -5611,6 +7111,7 @@ async fn web_event_socket(socket: WebSocket, bridge: BridgeState) {
             json!({
                 "type": "bridge_event_stream",
                 "status": "ready",
+                "pending_snapshots": true,
                 "sequence": backend.app_server_event_sequence().unwrap_or(0),
             })
             .to_string()
@@ -5662,6 +7163,10 @@ async fn web_event_socket(socket: WebSocket, bridge: BridgeState) {
     let mut service_snapshot = tokio::time::interval(Duration::from_secs(3));
     service_snapshot.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     service_snapshot.tick().await;
+    let mut watched = String::new();
+    let mut dirty = false;
+    let mut reads = tokio::task::JoinSet::new();
+    let mut pending_deadline = tokio::time::Instant::now();
     loop {
         tokio::select! {
             event = events.recv() => {
@@ -5672,12 +7177,46 @@ async fn web_event_socket(socket: WebSocket, bridge: BridgeState) {
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 };
+                if !dirty && !watched.is_empty() && pending_event_thread(&event) == Some(watched.as_str()) {
+                    pending_deadline = tokio::time::Instant::now() + Duration::from_millis(60);
+                    dirty = true;
+                }
                 if sender.send(AxumWsMessage::Text(event.to_string().into())).await.is_err() {
                     break;
                 }
             }
+            // Collect bursts without blocking the stream on queue/list or rollout reads.
+            _ = tokio::time::sleep_until(pending_deadline), if dirty && reads.is_empty() => {
+                dirty = false;
+                let state = bridge.clone();
+                let thread_id = watched.clone();
+                reads.spawn_blocking(move || {
+                    let result = dispatch(Request::PendingMessages { thread_id: Some(thread_id.clone()) }, &state);
+                    (thread_id, result.result)
+                });
+            }
+            Some(result) = reads.join_next(), if !reads.is_empty() => {
+                if let Ok((thread_id, Some(mut snapshot))) = result {
+                    if thread_id == watched && !dirty && snapshot["queue_backend"] == "app_server" {
+                        snapshot["type"] = json!("bridge_pending_snapshot");
+                        snapshot["thread_id"] = json!(thread_id);
+                        if sender.send(AxumWsMessage::Text(snapshot.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
             message = receiver.next() => {
                 match message {
+                    Some(Ok(AxumWsMessage::Text(text))) if text.len() < 512 => {
+                        if let Ok(frame) = serde_json::from_str::<Value>(&text) {
+                            if frame["type"] == "watch_pending" {
+                                watched = frame["thread_id"].as_str().unwrap_or_default().to_owned();
+                                dirty = !watched.is_empty();
+                                pending_deadline = tokio::time::Instant::now();
+                            }
+                        }
+                    }
                     Some(Ok(AxumWsMessage::Close(_))) | None | Some(Err(_)) => break,
                     _ => {}
                 }
@@ -6457,6 +7996,66 @@ fn relocated_workspace_roots(thread: &Value, old_cwd: &Path, target: &Path) -> V
     roots
 }
 
+fn update_pin_layout(home: &Path, change: impl FnOnce(&mut codex_bridge::PinLayout)) -> Response {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let save = || -> Result<codex_bridge::PinLayout> {
+        let dir = home.join("bridge");
+        let path = dir.join("pin-layout.json");
+        let mut layout = match fs::read(&path) {
+            Ok(data) => serde_json::from_slice(&data)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(error) => return Err(error.into()),
+        };
+        change(&mut layout);
+        fs::create_dir_all(&dir)?;
+        let mut nonce = [0u8; 12];
+        getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("cannot create layout id"))?;
+        let tmp = dir.join(format!("pin-layout-{nonce:02x?}.tmp"));
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        let result = (|| -> Result<()> {
+            serde_json::to_writer(&mut file, &layout)?;
+            file.sync_all()?;
+            fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result?;
+        Ok(layout)
+    };
+    match save() {
+        Ok(layout) => Response::success(json!({"layout": layout})),
+        Err(error) => backend_error(error),
+    }
+}
+
+// Desktop schedules can target an existing conversation or create a new one per run.
+fn pin_automations(home: &Path) -> rusqlite::Result<Vec<Value>> {
+    let db = Connection::open_with_flags(
+        home.join("sqlite/codex.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    db.busy_timeout(Duration::from_millis(100))?;
+    let mut query = db.prepare(
+        "SELECT a.id, a.name, a.status, COALESCE(NULLIF(a.target_thread_id, ''),
+            (SELECT r.thread_id FROM automation_runs r WHERE r.automation_id = a.id
+             AND r.thread_id IS NOT NULL ORDER BY r.created_at DESC LIMIT 1))
+         FROM automations a WHERE a.status IN ('ACTIVE', 'PAUSED')
+         ORDER BY a.updated_at DESC, a.id",
+    )?;
+    let rows = query.query_map([], |row| {
+        Ok(json!({
+            "id": row.get::<_, String>(0)?,
+            "name": row.get::<_, String>(1)?,
+            "status": row.get::<_, String>(2)?,
+            "thread_id": row.get::<_, Option<String>>(3)?,
+        }))
+    })?;
+    rows.collect()
+}
+
 fn pinned_thread_ids(write_backend: &CodexCliBackend) -> Result<Vec<String>, BackendFailure> {
     let mut ids = Vec::new();
     let mut cursor = None::<String>;
@@ -6701,13 +8300,14 @@ fn async_question_reply_ids(item: &Value) -> Vec<String> {
         .collect()
 }
 
-fn list_async_questions(
+fn list_async_items(
     write_backend: &CodexCliBackend,
     thread_id: &str,
-) -> Result<Vec<Value>, BackendFailure> {
+) -> Result<(Vec<Value>, Vec<Value>), BackendFailure> {
     let mut cursor = None::<String>;
     let mut seen_cursors = HashSet::new();
     let mut questions = Vec::new();
+    let mut notices = Vec::new();
     let mut answered = HashSet::new();
     for _ in 0..MAX_ASYNC_QUESTION_PAGES {
         let result = write_backend.app_server_rpc(
@@ -6737,11 +8337,18 @@ fn list_async_questions(
             let Some(turn_id) = entry.get("turnId").and_then(Value::as_str) else {
                 continue;
             };
-            let Some(items) = item.get("questions").and_then(Value::as_array) else {
-                continue;
-            };
-            if !items.is_empty() {
+            if let Some(items) = item
+                .get("questions")
+                .and_then(Value::as_array)
+                .filter(|q| !q.is_empty())
+            {
                 questions.push(json!({"item_id": item_id, "turn_id": turn_id, "questions": items}));
+            } else if let Some(text) = item
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|t| !t.trim().is_empty())
+            {
+                notices.push(json!({"item_id": item_id, "turn_id": turn_id, "text": text}));
             }
         }
         let Some(next) = result.get("nextCursor").and_then(Value::as_str) else {
@@ -6765,10 +8372,42 @@ fn list_async_questions(
             !answered.contains(&key)
         })
     });
-    Ok(questions)
+    Ok((questions, notices))
 }
 
 fn app_server_tools_for_messages(
+    write_backend: &CodexCliBackend,
+    cache: &AppServerToolCache,
+    thread_id: &str,
+    messages: &[ThreadMessage],
+) -> Result<HashMap<String, Vec<ThreadToolCall>>, BackendFailure> {
+    let mut result = native_tools_for_messages(write_backend, cache, thread_id, messages)?;
+    for message in messages {
+        if !message
+            .tools
+            .iter()
+            .any(|tool| tool.name.starts_with("collaboration."))
+        {
+            continue;
+        }
+        let Some(typed) = message.id.as_ref().and_then(|id| result.get_mut(id)) else {
+            continue;
+        };
+        // A subAgentActivity item may be the native representation of a rollout call.
+        // Preserve missing calls in timeline order for both summaries and detail lookups.
+        let mut next = typed.len();
+        for tool in message.tools.iter().rev() {
+            if let Some(index) = typed.iter().position(|other| other.call_id == tool.call_id) {
+                next = index;
+            } else if tool.name.starts_with("collaboration.") {
+                typed.insert(next, tool.clone());
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn native_tools_for_messages(
     write_backend: &CodexCliBackend,
     cache: &AppServerToolCache,
     thread_id: &str,
@@ -6992,6 +8631,16 @@ fn managed_services_snapshot(state: &BridgeState) -> Value {
             "threads": state.whisper.as_ref().and_then(|config| config.threads),
             "status": whisper,
         },
+        "whiskey": {
+            "enabled": state.whiskey.is_some(),
+            "listen": state.whiskey.as_ref().map(|config| config.listen),
+            "ready": state.whiskey.as_ref().is_some_and(whiskey_is_ready),
+        },
+        "audio_backend": {
+            "selected": selected_audio_backend(state),
+            "whisper_available": state.whisper.is_some(),
+            "whiskey_available": state.whiskey.is_some(),
+        },
     })
 }
 
@@ -7095,6 +8744,35 @@ fn whisper_is_ready(_config: &WhisperRuntimeConfig) -> bool {
     false
 }
 
+#[cfg(feature = "whiskey")]
+fn whiskey_is_ready(config: &WhiskeyRuntimeConfig) -> bool {
+    whiskey::is_ready(config)
+}
+
+#[cfg(not(feature = "whiskey"))]
+fn whiskey_is_ready(_config: &WhiskeyRuntimeConfig) -> bool {
+    false
+}
+
+#[cfg(feature = "whiskey")]
+fn transcribe_with_whiskey(
+    config: &WhiskeyRuntimeConfig,
+    audio: &codex_bridge::RealtimeAudioChunk,
+) -> std::result::Result<String, BackendFailure> {
+    whiskey::transcribe(config, audio)
+}
+
+#[cfg(not(feature = "whiskey"))]
+fn transcribe_with_whiskey(
+    _config: &WhiskeyRuntimeConfig,
+    _audio: &codex_bridge::RealtimeAudioChunk,
+) -> std::result::Result<String, BackendFailure> {
+    Err(BackendFailure {
+        code: "audio_transcription_unavailable",
+        message: "codex-bridge was built without the whiskey feature".to_owned(),
+    })
+}
+
 #[cfg(feature = "whisper")]
 fn transcribe_with_whisper(
     config: &WhisperRuntimeConfig,
@@ -7126,17 +8804,32 @@ fn refresh_server_capabilities(state: &BridgeState) -> Value {
 }
 
 fn apply_audio_transcription_capability(state: &BridgeState, native: Value) -> Value {
+    let selected = selected_audio_backend(state);
     let native_enabled = native
         .get("enabled")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let use_whisper = selected == "whisper_cpp"
+        || (selected == "auto" && !native_enabled && state.whiskey.is_none());
     if let Some(needed) = state.whisper_needed.as_ref() {
-        set_whisper_needed(needed, !native_enabled);
+        set_whisper_needed(needed, use_whisper);
     }
-    let audio_transcription = if native_enabled {
+    let audio_transcription = if selected == "auto" && native_enabled {
         let mut native = native;
         native["backend"] = json!("app_server_realtime");
         native
+    } else if selected == "whiskey_asr" || (selected == "auto" && state.whiskey.is_some()) {
+        let Some(config) = state.whiskey.as_ref() else {
+            return json!({"audio_transcription": {"enabled": false, "backend": "whiskey_asr", "reason": "whiskey_unavailable"}});
+        };
+        let ready = whiskey_is_ready(config);
+        json!({
+            "enabled": ready,
+            "reason": if ready { Value::Null } else { json!("whiskey_unavailable") },
+            "auth_mode": native.get("auth_mode").cloned().unwrap_or(Value::Null),
+            "backend": "whiskey_asr",
+            "app_server_reason": native.get("reason").cloned().unwrap_or(Value::Null),
+        })
     } else if let Some(config) = state.whisper.as_ref() {
         let process_running = state
             .whisper_status
@@ -7158,6 +8851,14 @@ fn apply_audio_transcription_capability(state: &BridgeState, native: Value) -> V
         cached.clone_from(&capabilities);
     }
     capabilities
+}
+
+fn selected_audio_backend(state: &BridgeState) -> String {
+    state
+        .audio_backend
+        .read()
+        .map(|selected| selected.clone())
+        .unwrap_or_else(|_| "auto".to_owned())
 }
 
 fn set_whisper_needed(needed: &watch::Sender<bool>, want: bool) {
@@ -7235,10 +8936,40 @@ fn server_capabilities_snapshot(state: &BridgeState) -> Value {
         })
 }
 
+fn priority_row(thread: &Value, receipts: &Value) -> Option<Value> {
+    let id = thread["id"].as_str()?;
+    let status = &thread["status"];
+    let active = status["type"] == "active";
+    let unread = !receipts[id]["firstUnread"].is_null();
+    let waiting = status["activeFlags"].as_array().is_some_and(|flags| {
+        flags.iter().any(|f| f == "waitingOnApproval" || f == "waitingOnUserInput")
+    });
+    if !(active || unread || waiting) || thread["ephemeral"] == true {
+        return None;
+    }
+    let title = thread["name"].as_str().filter(|name| !name.is_empty())
+        .or_else(|| thread["preview"].as_str()).unwrap_or(id);
+    Some(json!({
+        "id": id, "title": title.chars().take(120).collect::<String>(),
+        "cwd": thread["cwd"], "git_branch": thread["gitInfo"]["branch"],
+        "updated_at_ms": thread["updatedAt"].as_u64().unwrap_or(0).saturating_mul(1000),
+        "priority": if waiting { "waiting" } else if active { "active" } else { "unread" },
+    }))
+}
+
 fn app_server_list_all(
     write_backend: &CodexCliBackend,
     method: &str,
+    params: Value,
+) -> Result<Vec<Value>, BackendFailure> {
+    collect_server_pages(write_backend, method, params, |item, _| Some(item.clone()))
+}
+
+fn collect_server_pages(
+    write_backend: &CodexCliBackend,
+    method: &str,
     mut params: Value,
+    project: impl Fn(&Value, &Value) -> Option<Value>,
 ) -> Result<Vec<Value>, BackendFailure> {
     let mut data = Vec::new();
     let mut cursor = None::<String>;
@@ -7253,7 +8984,7 @@ fn app_server_list_all(
                 code: "app_server_protocol_error",
                 message: format!("{method} returned no data array"),
             })?;
-        data.extend(page.iter().cloned());
+        data.extend(page.iter().filter_map(|item| project(item, &result["readStates"])));
         let next = result
             .get("nextCursor")
             .and_then(Value::as_str)
@@ -7292,21 +9023,12 @@ fn temporary_fork_turn_id(thread: &Value, requested: &str) -> Result<String, &'s
         .ok_or("finish the first turn before creating a temporary conversation")
 }
 
-fn fork_turn_is_completed(thread: &Value, requested: &str) -> bool {
-    thread
-        .pointer("/thread/turns")
-        .and_then(Value::as_array)
-        .and_then(|turns| {
-            turns
-                .iter()
-                .find(|turn| turn.get("id").and_then(Value::as_str) == Some(requested))
-        })
-        .is_some_and(|turn| turn.get("status").and_then(Value::as_str) == Some("completed"))
+fn fork_turn_is_completed(turn: Option<&Value>) -> bool {
+    turn.is_some_and(|turn| turn["status"] == "completed")
 }
 
 fn fetch_app_server_project_index(
     write_backend: &CodexCliBackend,
-    include_archived: bool,
     codex_home: &Path,
 ) -> Result<ThreadProjectIndex, BackendFailure> {
     let projects = app_server_list_all(
@@ -7321,7 +9043,19 @@ fn fetch_app_server_project_index(
     let sections = app_server_list_all(write_backend, "threadSection/list", json!({"limit": 100}))
         .unwrap_or_default();
     let source_kinds = json!(["cli", "vscode", "exec", "appServer", "unknown"]);
+    // Archive visibility filters rollout rows, not the metadata used to group them.
+    // A newly active rollout can still have an archived state-db entry briefly.
     let mut threads = app_server_list_all(
+        write_backend,
+        "thread/list",
+        json!({
+            "limit": 100,
+            "sourceKinds": source_kinds,
+            "archived": true,
+            "useStateDbOnly": true,
+        }),
+    )?;
+    threads.extend(app_server_list_all(
         write_backend,
         "thread/list",
         json!({
@@ -7330,19 +9064,7 @@ fn fetch_app_server_project_index(
             "archived": false,
             "useStateDbOnly": true,
         }),
-    )?;
-    if include_archived {
-        threads.extend(app_server_list_all(
-            write_backend,
-            "thread/list",
-            json!({
-                "limit": 100,
-                "sourceKinds": source_kinds,
-                "archived": true,
-                "useStateDbOnly": true,
-            }),
-        )?);
-    }
+    )?);
     let mut index = ThreadProjectIndex::from_app_server_with_sections(
         &json!({"data": projects}),
         &json!({"data": sections}),
@@ -7376,12 +9098,12 @@ fn app_server_project_index(
             return Some(cached.index.clone());
         }
     }
-    let index = fetch_app_server_project_index(write_backend, include_archived, codex_home).ok()?;
+    let index = fetch_app_server_project_index(write_backend, codex_home).ok()?;
     session_store.sync_thread_cwds(&index);
     if let Ok(mut cached) = cache.index.write() {
         *cached = Some(CachedAppServerProjectIndex {
             refreshed_at: Instant::now(),
-            includes_archived: include_archived,
+            includes_archived: true,
             index: index.clone(),
         });
     }
@@ -7423,14 +9145,99 @@ fn editable_interrupted_turn(
     Ok(Some(turn))
 }
 
+fn rerunnable_prompt_from_turn(turn: &Value) -> Option<Vec<Value>> {
+    if !matches!(
+        turn.get("status")?.as_str()?,
+        "completed" | "interrupted" | "failed"
+    ) || turn.get("itemsView")?.as_str()? != "full"
+    {
+        return None;
+    }
+    let prompt = turn
+        .get("items")?
+        .as_array()?
+        .iter()
+        .find(|item| item.get("type").and_then(Value::as_str) == Some("userMessage"))?;
+    let input = prompt.get("content")?.as_array()?.clone();
+    let texts = input
+        .iter()
+        .filter(|item| item["type"] == "text")
+        .collect::<Vec<_>>();
+    if texts.len() != 1 || texts[0].get("text")?.as_str().is_none() {
+        return None;
+    }
+    if texts[0]
+        .get("text_elements")
+        .and_then(Value::as_array)
+        .is_some_and(|elements| !elements.is_empty())
+    {
+        return None;
+    }
+    Some(input)
+}
+
+fn rerunnable_prompt(
+    write_backend: &CodexCliBackend,
+    thread_id: &str,
+    turn_id: &str,
+) -> Result<Option<Vec<Value>>, BackendFailure> {
+    Ok(find_server_turn(write_backend, thread_id, turn_id, "full")?
+        .as_ref().and_then(rerunnable_prompt_from_turn))
+}
+
+fn find_server_turn(
+    write_backend: &CodexCliBackend,
+    thread_id: &str,
+    turn_id: &str,
+    items_view: &str,
+) -> Result<Option<Value>, BackendFailure> {
+    let mut cursor = None::<String>;
+    let mut seen = HashSet::new();
+    loop {
+        let page = write_backend.app_server_rpc(
+            "thread/turns/list",
+            json!({"threadId": thread_id, "sortDirection": "desc", "limit": 100,
+                   "itemsView": items_view, "cursor": cursor}),
+        )?;
+        let turns = page
+            .get("data")
+            .and_then(Value::as_array)
+            .ok_or_else(|| BackendFailure {
+                code: "app_server_protocol_error",
+                message: "thread/turns/list returned no data array".to_owned(),
+            })?;
+        if let Some(turn) = turns.iter().find(|turn| turn["id"] == turn_id) {
+            return Ok(Some(turn.clone()));
+        }
+        let Some(next) = page.get("nextCursor").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        if !seen.insert(next.to_owned()) {
+            return Err(BackendFailure {
+                code: "app_server_protocol_error",
+                message: "thread/turns/list repeated a pagination cursor".to_owned(),
+            });
+        }
+        cursor = Some(next.to_owned());
+    }
+}
+
 fn interrupted_prompt_from_turn_page(page: &Value) -> Option<Value> {
     let turn = page.get("data")?.as_array()?.first()?;
-    if turn["status"] != "interrupted" || turn["itemsView"] != "full" {
+    if turn["itemsView"] != "full" {
         return None;
     }
     let items = turn.get("items")?.as_array()?;
     let mut prompts = items.iter().filter(|item| item["type"] == "userMessage");
     let prompt = prompts.next()?;
+    let can_retry_original = items.len() == 1
+        && matches!(
+            turn["status"].as_str(),
+            Some("interrupted" | "failed" | "completed")
+        );
+    if turn["status"] != "interrupted" && !can_retry_original {
+        return None;
+    }
     // A second userMessage in the same turn represents steer input.
     if prompts.next().is_some() {
         return None;
@@ -7452,7 +9259,9 @@ fn interrupted_prompt_from_turn_page(page: &Value) -> Option<Value> {
     }
     let text = texts[0].get("text")?.as_str()?;
     let turn_id = turn.get("id")?.as_str()?;
-    Some(json!({"turn_id": turn_id, "text": text, "input": input}))
+    Some(
+        json!({"turn_id": turn_id, "text": text, "input": input, "can_retry_original": can_retry_original, "interrupted": turn["status"] == "interrupted"}),
+    )
 }
 
 enum ReliableQueueStep {
@@ -7555,21 +9364,44 @@ fn spawn_reliable_queue_delivery(
     });
 }
 
-fn wait_for_pending_submission(
-    pending_messages: &PendingMessages,
-    id: &str,
-) -> Option<PendingMessage> {
-    let deadline = Instant::now() + Duration::from_secs(35);
-    loop {
-        let entry = pending_messages.get(id)?;
-        if !matches!(entry.status.as_str(), "queueing" | "steering") || Instant::now() >= deadline {
-            return Some(entry);
-        }
-        std::thread::sleep(Duration::from_millis(100));
+fn annotate_notification(request: &mut Request) -> Option<delegation::Priority> {
+    let (origin, text) = match request {
+        Request::Send { origin, text, .. } | Request::Steer { origin, text, .. } => (origin, text),
+        _ => return None,
+    };
+    if !origin.source_thread_id.as_deref().is_some_and(delegation::valid_id) || text.trim().is_empty() {
+        return None;
     }
+    let priority = origin.priority.unwrap_or_default();
+    text.insert_str(0, &format!("{}\n", priority.instruction()));
+    Some(priority)
 }
 
-fn dispatch(request: Request, state: &BridgeState) -> Response {
+fn dispatch(mut request: Request, state: &BridgeState) -> Response {
+    let changed = match &request {
+        Request::Send { thread_id, .. } | Request::Steer { thread_id, .. } =>
+            thread_id.clone().or_else(|| state.selected_thread.read().ok()?.clone()),
+        Request::PendingMessageDelete { thread_id, .. }
+        | Request::DraftSave { thread_id, .. }
+        | Request::DraftSend { thread_id, .. }
+        | Request::PendingMessagesMerge { thread_id, .. }
+        | Request::PendingMessageStart { thread_id, .. } => Some(thread_id.clone()),
+        _ => None,
+    };
+    let priority = annotate_notification(&mut request);
+    let mut response = dispatch_request(request, state);
+    if let (Some(priority), Some(result)) = (priority, response.result.as_mut()) {
+        result["priority"] = json!(priority);
+    }
+    if let Some(thread_id) = changed {
+        state.write_backend.publish_bridge_event(json!({
+            "type": "bridge_pending_changed", "thread_id": thread_id
+        }));
+    }
+    response
+}
+
+fn dispatch_request(request: Request, state: &BridgeState) -> Response {
     let socket_path = state.socket_path.as_path();
     let session_store = state.session_store.as_ref();
     let write_backend = state.write_backend.as_ref();
@@ -7599,10 +9431,39 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
             Ok(usage) => Response::success(json!(usage)),
             Err(error) => Response::error("usage_unavailable", error.to_string()),
         },
+        Request::ThreadUsage {
+            thread_id,
+            from,
+            to,
+            offset,
+            limit,
+        } => {
+            if thread_id.is_empty() || thread_id.len() > 256 || limit == 0 || limit > 1000 {
+                return Response::error(
+                    "invalid_request",
+                    "thread id and limit must be valid (limit 1..1000)",
+                );
+            }
+            match session_store.thread_usage(
+                &thread_id,
+                from.as_deref(),
+                to.as_deref(),
+                offset,
+                limit,
+            ) {
+                Ok(Some(usage)) => Response::success(usage),
+                Ok(None) => Response::error(
+                    "thread_not_found",
+                    "thread was not found in the rollout store",
+                ),
+                Err(error) => Response::error("usage_unavailable", error.to_string()),
+            }
+        }
         Request::InterruptedTurnEdit { thread_id } => {
             match editable_interrupted_turn(write_backend, &thread_id) {
                 Ok(turn) => Response::success(json!({"turn": turn.map(|turn| json!({
                     "turn_id": turn["turn_id"], "text": turn["text"],
+                    "can_retry_original": turn["can_retry_original"], "interrupted": turn["interrupted"],
                 }))})),
                 Err(error) => write_backend_error(error),
             }
@@ -7613,11 +9474,8 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
             text,
             submission_id,
         } => {
-            if text.trim().is_empty() || submission_id.trim().is_empty() {
-                return Response::error(
-                    "invalid_request",
-                    "edited prompt and submission ID are required",
-                );
+            if submission_id.trim().is_empty() {
+                return Response::error("invalid_request", "submission ID is required");
             }
             let resolved =
                 match resolve_write_target(Some(thread_id), session_store, selected_thread) {
@@ -7636,6 +9494,14 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                     ),
                     Err(error) => return write_backend_error(error),
                 };
+            if (text.trim().is_empty() && turn["can_retry_original"] != true)
+                || (!text.trim().is_empty() && turn["interrupted"] != true)
+            {
+                return Response::error(
+                    "turn_not_editable",
+                    "the latest turn already contains model output",
+                );
+            }
             let mut input = turn["input"].as_array().cloned().unwrap_or_default();
             let Some(first_text) = input.iter_mut().find(|item| item["type"] == "text") else {
                 return Response::error(
@@ -7643,9 +9509,11 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                     "the original prompt has no editable text",
                 );
             };
-            first_text["text"] = json!(text);
-            if let Some(object) = first_text.as_object_mut() {
-                object.remove("text_elements");
+            if !text.trim().is_empty() {
+                first_text["text"] = json!(text);
+                if let Some(object) = first_text.as_object_mut() {
+                    object.remove("text_elements");
+                }
             }
             if let Err(error) = write_backend.app_server_rpc(
                 "thread/revert",
@@ -7656,6 +9524,7 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
             ) {
                 return write_backend_error(error);
             }
+            session_store.invalidate_history_cache(&resolved.thread.rollout_path);
             match write_backend.start_turn(&resolved.thread.id, &input, &submission_id) {
                 Ok(started) => Response::success(json!({
                     "action": "interrupted_turn_retry",
@@ -7669,6 +9538,89 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                         error.message
                     ),
                 ),
+            }
+        }
+        Request::PromptRerun {
+            thread_id,
+            turn_id,
+            text,
+            submission_id,
+        } => {
+            if thread_id.is_empty()
+                || thread_id.len() > 256
+                || turn_id.is_empty()
+                || turn_id.len() > 256
+                || text.trim().is_empty()
+                || submission_id.is_empty()
+                || submission_id.len() > 256
+            {
+                return Response::error(
+                    "invalid_request",
+                    "thread, turn, text and submission ID are required",
+                );
+            }
+            let resolved =
+                match resolve_write_target(Some(thread_id.clone()), session_store, selected_thread)
+                {
+                    Ok(resolved) => resolved,
+                    Err(response) => return response,
+                };
+            if let Err(response) = require_owned_thread_writer(write_backend, &thread_id) {
+                return response;
+            }
+            let mut input = match rerunnable_prompt(write_backend, &thread_id, &turn_id) {
+                Ok(Some(input)) => input,
+                Ok(None) => {
+                    return Response::error(
+                        "turn_not_rerunnable",
+                        "the selected turn has no editable plain-text prompt",
+                    )
+                }
+                Err(error) => return write_backend_error(error),
+            };
+            let first_text = input
+                .iter_mut()
+                .find(|item| item["type"] == "text")
+                .expect("validated prompt text");
+            first_text["text"] = json!(text);
+            if let Some(object) = first_text.as_object_mut() {
+                object.remove("text_elements");
+            }
+            if let Err(error) = write_backend.app_server_rpc(
+                "thread/revert",
+                json!({"threadId": thread_id, "beforeTurnId": turn_id}),
+            ) {
+                return write_backend_error(error);
+            }
+            session_store.invalidate_history_cache(&resolved.thread.rollout_path);
+            match write_backend.start_turn(&thread_id, &input, &submission_id) {
+                Ok(started) => Response::success(json!({
+                    "action": "prompt_rerun", "thread_id": thread_id, "turn_id": started.turn_id,
+                })),
+                Err(error) => Response::error(
+                    "retry_start_failed_after_revert",
+                    format!(
+                        "history reverted, but the edited prompt could not start: {}",
+                        error.message
+                    ),
+                ),
+            }
+        }
+        Request::ThreadLastError { thread_id } => {
+            if thread_id.is_empty() || thread_id.len() > 256 {
+                return Response::error("invalid_request", "thread id is required");
+            }
+            match write_backend.app_server_rpc(
+                "thread/turns/list",
+                json!({"threadId": thread_id, "sortDirection": "desc", "limit": 1, "itemsView": "summary"}),
+            ) {
+                Ok(page) => {
+                    let turn = page.get("data").and_then(Value::as_array).and_then(|items| items.first());
+                    Response::success(json!({"turn_id": turn.and_then(|turn| turn["id"].as_str()),
+                        "status": turn.and_then(|turn| turn["status"].as_str()),
+                        "error": turn.and_then(|turn| turn.get("error")).filter(|error| !error.is_null())}))
+                }
+                Err(error) => write_backend_error(error),
             }
         }
         Request::Status => {
@@ -7730,17 +9682,232 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
             "host_executor": host_executor.summary(),
             }))
         }
+        Request::DraftSave { thread_id, submission_id, text, attachments } => {
+            if thread_id.is_empty() || submission_id.is_empty() || submission_id.len() > 112
+                || !submission_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return Response::error("invalid_request", "Invalid draft identifier");
+            }
+            if let Err(error) = composer_input(session_store.home(), &text, &attachments) {
+                return error;
+            }
+            let _guard = pending_messages.draft_operation.lock().expect("draft operation");
+            let id = format!("draft-{submission_id}");
+            let draft = SavedDraft { id: id.clone(), thread_id, text, attachments };
+            let existing = pending_messages.drafts.read().expect("draft lock")
+                .iter().find(|item| item.id == id).cloned();
+            if let Some(existing) = existing {
+                if existing != draft {
+                    return Response::error("invalid_submission_id", "Draft identifier already used");
+                }
+            } else if pending_messages.get(&id).is_some() {
+                return Response::error("draft_sent", "Draft already submitted");
+            } else if let Err(error) = pending_messages.update_drafts(|items| items.push(draft)) {
+                return Response::error("draft_save_failed", error.to_string());
+            }
+            Response::success(json!({"status":"draft","id":id}))
+        }
+        Request::DraftSend { thread_id, id } => {
+            let _guard = pending_messages.draft_operation.lock().expect("draft operation");
+            let draft = pending_messages.drafts.read().expect("draft lock")
+                .iter().find(|item| item.id == id && item.thread_id == thread_id).cloned();
+            let Some(draft) = draft else {
+                return Response::error("draft_not_found", "Draft no longer exists");
+            };
+            // Reuse the same receipt if a restart interrupts the handoff.
+            let response = dispatch_request(Request::Send {
+                origin: Default::default(), thread_id: Some(thread_id),
+                text: draft.text, attachments: draft.attachments,
+                submission_id: Some(id.clone()), ensure_delivery: false,
+            }, state);
+            if !response.ok && pending_messages.get(&id).is_some_and(|m| m.status == "failed") {
+                // Keep the editable draft as the sole retry surface.
+                pending_messages.dismiss(&id, &draft.thread_id);
+            }
+            if response.ok {
+                if let Err(error) = pending_messages.update_drafts(|items| items.retain(|d| d.id != id)) {
+                    return Response::error("draft_cleanup_failed", error.to_string());
+                }
+            }
+            response
+        }
         Request::PendingMessages { thread_id } => {
+            let revision = PENDING_REVISION.fetch_add(1, Ordering::Relaxed);
             let (queued, queue_backend) =
                 queued_messages_for_thread(session_store, write_backend, thread_id.as_deref());
+            let messages = pending_messages.reconcile(session_store, queued, thread_id.as_deref());
+            let mut messages: Vec<_> = messages
+                .iter()
+                .map(|m| {
+                    let mut view = json!(m);
+                    if let Some((source, text)) = delegation::parse(&m.text) {
+                        view["text"] = json!(text);
+                        view["source_thread_id"] = json!(source);
+                    }
+                    view
+                })
+                .collect();
+            attach_source_titles(session_store.home(), messages.iter_mut());
+            for draft in pending_messages.drafts.read().expect("draft lock").iter() {
+                if thread_id.as_ref().is_none_or(|id| id == &draft.thread_id)
+                    && !messages.iter().any(|m| m["id"] == draft.id) {
+                    messages.push(json!({
+                        "id": draft.id, "thread_id": draft.thread_id,
+                        "text": pending_input_summary(&draft.text, &draft.attachments),
+                        "action":"draft", "status":"draft", "source":"bridge_draft",
+                    }));
+                }
+            }
+            let applied_ids: Vec<String> = pending_messages
+                .completed
+                .read()
+                .expect("receipt lock")
+                .iter()
+                .filter(|entry| Some(&entry.thread_id) == thread_id.as_ref())
+                .map(|entry| entry.id.clone())
+                .collect();
             Response::success(json!({
-                "messages": pending_messages.reconcile(session_store, queued, thread_id.as_deref()),
+                "messages": messages,
+                "revision": revision,
+                "applied_ids": applied_ids,
                 "queue_backend": queue_backend,
             }))
         }
-        Request::PendingMessageDelete { id, thread_id } => {
-            let (queued, _) =
+        Request::UnifiedStatus => {
+            let Some(agent) = &state.unified_agent else {
+                return Response::error(
+                    "unified_unavailable",
+                    "unified agent preview is unavailable",
+                );
+            };
+            match agent.status() {
+                Ok(mut status) => {
+                    let coordinator = agent.thread_id();
+                    let active = state.session_run_states.snapshot().into_iter()
+                        .filter(|(id, phase)| *phase == "active" && coordinator.as_deref() != Some(id))
+                        .map(|(id, _)| {
+                            let thread = session_store.find_thread(&id).ok().flatten();
+                            json!({"id": id, "title": thread.as_ref().and_then(|thread| thread.title.as_deref()),
+                                "cwd": thread.as_ref().map(|thread| &thread.cwd)})
+                        }).collect::<Vec<_>>();
+                    status["active_threads"] = json!(active);
+                    Response::success(status)
+                }
+                Err(error) => Response::error("unified_status_failed", error.to_string()),
+            }
+        }
+        Request::UnifiedTasks => {
+            let Some(agent) = &state.unified_agent else {
+                return Response::error(
+                    "unified_unavailable",
+                    "unified agent preview is unavailable",
+                );
+            };
+            match agent.tasks() {
+                Ok(tasks) => Response::success(tasks),
+                Err(error) => Response::error("unified_tasks_failed", error.to_string()),
+            }
+        }
+        Request::UnifiedOpen { workdir } => {
+            let Some(agent) = &state.unified_agent else {
+                return Response::error(
+                    "unified_unavailable",
+                    "unified agent preview is unavailable",
+                );
+            };
+            match agent.open(workdir.as_deref(), write_backend, session_store) {
+                Ok(status) => Response::success(status),
+                Err(error) => Response::error("unified_open_failed", error.to_string()),
+            }
+        }
+        Request::UnifiedEnable { enabled } => {
+            let Some(agent) = &state.unified_agent else {
+                return Response::error(
+                    "unified_unavailable",
+                    "unified agent preview is unavailable",
+                );
+            };
+            match agent.set_enabled(enabled) {
+                Ok(status) => Response::success(status),
+                Err(error) => Response::error("unified_enable_failed", error.to_string()),
+            }
+        }
+        Request::UnifiedInbox { thread_id, limit } => {
+            let Some(agent) = &state.unified_agent else {
+                return Response::error(
+                    "unified_unavailable",
+                    "unified agent preview is unavailable",
+                );
+            };
+            match agent.inbox(&thread_id, limit) {
+                Ok(mut inbox) => {
+                    match read_native_queue(write_backend, &thread_id) {
+                        Ok(queue) => inbox["queue_messages"] = json!(queue),
+                        Err(error) => inbox["queue_error"] = json!(error.message),
+                    }
+                    Response::success(inbox)
+                }
+                Err(error) => Response::error("unified_inbox_failed", error.to_string()),
+            }
+        }
+        Request::UnifiedNotify {
+            thread_id,
+            reason,
+            message,
+        } => {
+            let Some(agent) = &state.unified_agent else {
+                return Response::error(
+                    "unified_unavailable",
+                    "unified agent preview is unavailable",
+                );
+            };
+            match agent.notify(&thread_id, &reason, &message) {
+                Ok(result) => Response::success(result),
+                Err(error) => Response::error("unified_notify_failed", error.to_string()),
+            }
+        }
+        Request::UnifiedReply {
+            thread_id,
+            message,
+            update_id,
+        } => {
+            let Some(agent) = &state.unified_agent else {
+                return Response::error(
+                    "unified_unavailable",
+                    "unified agent preview is unavailable",
+                );
+            };
+            match agent.reply(&thread_id, &message, update_id) {
+                Ok(result) => Response::success(result),
+                Err(error) => Response::error("unified_reply_failed", error.to_string()),
+            }
+        }
+        Request::PendingMessageDelete {
+            id,
+            thread_id,
+            discard,
+        } => {
+            if id.starts_with("draft-") {
+                let _guard = pending_messages.draft_operation.lock().expect("draft operation");
+                let saved = pending_messages.drafts.read().expect("draft lock")
+                    .iter().find(|d| d.id == id && d.thread_id == thread_id).cloned();
+                if let Some(saved) = saved {
+                    if let Err(error) = pending_messages.update_drafts(|items| items.retain(|d| d.id != id)) {
+                        return Response::error("draft_delete_failed", error.to_string());
+                    }
+                    return Response::success(json!({
+                        "deleted":true, "thread_id":thread_id, "message_action":"draft",
+                        "text":if discard { String::new() } else { saved.text },
+                        "attachments":if discard { Vec::new() } else { saved.attachments },
+                    }));
+                }
+            }
+            let (queued, queue_backend) =
                 queued_messages_for_thread(session_store, write_backend, Some(&thread_id));
+            let native_ids: HashSet<_> = queued
+                .iter()
+                .filter_map(|e| e.queued_submission_id.clone())
+                .collect();
             let entry = pending_messages
                 .reconcile(session_store, queued, Some(&thread_id))
                 .into_iter()
@@ -7757,7 +9924,64 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                     "the input has left the withdrawable queue and is awaiting rollout confirmation",
                 );
             }
-            let queue_deleted = if let Some(queued_submission_id) = &entry.queued_submission_id {
+            let stale = entry.action == "queue"
+                && entry.status == "failed"
+                && queue_backend == "app_server"
+                && entry
+                    .queued_submission_id
+                    .as_ref()
+                    .is_some_and(|id| !native_ids.contains(id));
+            let saved_input = if discard {
+                None
+            } else {
+                pending_messages.original_input(&entry.id)
+            };
+            let queued_input =
+                if !discard && saved_input.is_none() && entry.source == "app_server_queue" {
+                    match entry.queued_submission_id.as_deref().map(|queued_id| {
+                        native_queued_input(write_backend, &entry.thread_id, queued_id)
+                    }) {
+                        Some(Ok(input)) => input,
+                        Some(Err(error)) => return write_backend_error(error),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+            let restored = if discard {
+                None
+            } else {
+                match saved_input.or(queued_input) {
+                    Some(input) => match restore_queued_input(session_store.home(), &input) {
+                        Some(restored) => Some(restored),
+                        None => {
+                            return Response::error(
+                                "pending_attachment_unavailable",
+                                "queued attachments cannot be restored safely",
+                            )
+                        }
+                    },
+                    None => {
+                        if [
+                            "[Image attachment]",
+                            "[File attachment]",
+                            "[Pasted text attachment]",
+                        ]
+                        .iter()
+                        .any(|marker| entry.text.contains(marker))
+                        {
+                            return Response::error(
+                                "pending_attachment_unavailable",
+                                "queued attachments are no longer available for restoration",
+                            );
+                        }
+                        None
+                    }
+                }
+            };
+            let queue_deleted = if stale {
+                false
+            } else if let Some(queued_submission_id) = &entry.queued_submission_id {
                 let result = match write_backend.app_server_rpc(
                     "thread/queue/delete",
                     json!({
@@ -7793,12 +10017,20 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                 false
             };
             pending_messages.dismiss(&entry.id, &entry.thread_id);
+            let (restored_text, restored_attachments) = restored.unwrap_or_else(|| {
+                (
+                    delegation::parse(&entry.text).map_or(entry.text.clone(), |(_, body)| body),
+                    Vec::new(),
+                )
+            });
             Response::success(json!({
                 "action": "pending_message_delete",
                 "deleted": true,
                 "queue_deleted": queue_deleted,
+                "discarded": discard,
                 "thread_id": entry.thread_id,
-                "text": entry.text,
+                "text": restored_text,
+                "attachments": restored_attachments,
                 "message_action": entry.action,
             }))
         }
@@ -7819,10 +10051,22 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                 Ok(queued) => queued,
                 Err(error) => return write_backend_error(error),
             };
+            let native_id = pending_messages
+                .get(&id)
+                .and_then(|m| m.queued_submission_id);
+            let source = queued
+                .iter()
+                .find(|entry| {
+                    entry.id == id
+                        || (native_id.is_some() && entry.queued_submission_id == native_id)
+                })
+                .and_then(|entry| delegation::parse(&entry.text))
+                .map(|(id, _)| id.to_owned());
             let mergeable = queued
                 .into_iter()
                 .filter(|entry| {
-                    entry.status == "queued"
+                    delegation::parse(&entry.text).map(|(id, _)| id) == source.as_deref()
+                        && entry.status == "queued"
                         && entry.action == "queue"
                         && !entry.text.lines().any(|line| {
                             matches!(
@@ -7835,7 +10079,8 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                         })
                 })
                 .collect::<Vec<_>>();
-            if mergeable.len() < 2 || mergeable.iter().all(|entry| entry.id != id) {
+            let removed_ids = pending_messages.merged_queue_ids(&thread_id, &mergeable);
+            if mergeable.len() < 2 || !removed_ids.contains(&id) {
                 return Response::error(
                     "pending_messages_not_mergeable",
                     "at least two withdrawable text-only queue messages are required",
@@ -7843,10 +10088,17 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
             }
             let merged_text = mergeable
                 .iter()
-                .map(|entry| entry.text.trim())
+                .map(|entry| {
+                    delegation::parse(&entry.text)
+                        .map_or_else(|| entry.text.trim().to_owned(), |(_, body)| body)
+                })
                 .filter(|text| !text.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n\n");
+            let merged_text = match &source {
+                Some(id) => delegation::envelope(id, &merged_text),
+                None => merged_text,
+            };
             let merged_client_id = format!(
                 "bridge-merge-{}",
                 pending_messages.next_id.fetch_add(1, Ordering::Relaxed) + 1
@@ -7884,8 +10136,10 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
             if let Some(reason) = failure {
                 let _ = delete_native_queue(write_backend, &thread_id, &merged_queue_id);
                 let mut restore_failed = false;
+                for removed_id in pending_messages.merged_queue_ids(&thread_id, &deleted) {
+                    pending_messages.dismiss(&removed_id, &thread_id);
+                }
                 for entry in &deleted {
-                    pending_messages.dismiss(&entry.id, &thread_id);
                     let restore_id = format!(
                         "bridge-restore-{}",
                         pending_messages.next_id.fetch_add(1, Ordering::Relaxed) + 1
@@ -7916,13 +10170,14 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                     },
                 );
             }
-            for entry in &mergeable {
-                pending_messages.dismiss(&entry.id, &thread_id);
+            for removed_id in &removed_ids {
+                pending_messages.dismiss(removed_id, &thread_id);
             }
             Response::success(json!({
                 "action": "pending_messages_merge",
                 "thread_id": thread_id,
                 "merged_count": mergeable.len(),
+                "removed_ids": removed_ids,
                 "message": {
                     "id": merged_client_id,
                     "text": merged_text,
@@ -8165,6 +10420,7 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                 );
             }
             let started = Instant::now();
+            let receipt = before.is_none().then(|| session_store.unread_revision(&thread_id)).flatten();
             let read = session_store.read_message_page_profiled(
                 &thread_id,
                 before.map(|value| value as usize),
@@ -8179,6 +10435,11 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                 });
             let response = match read {
                 Ok(Some((thread, mut page, profile))) => {
+                    let read_revision = receipt.and_then(|(revision, published)| {
+                        page.messages.iter().rev().any(|m| m.turn_id.as_ref() == Some(&published)
+                            && m.role == "assistant" && m.phase.as_deref() == Some("final_answer"))
+                            .then_some(revision)
+                    });
                     let tool_source = match app_server_tools_for_messages(
                         write_backend,
                         app_server_tools,
@@ -8190,16 +10451,21 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                         }
                         _ => "rollout_jsonl",
                     };
-                    let messages = compact_web_message_page(&page.messages, page.start);
-                    let leading_turn_users = page
+                    let mut messages = compact_web_message_page(&page.messages, page.start);
+                    let mut leading_turn_users = page
                         .leading_turn_users
                         .iter()
                         .map(|(index, message)| compact_web_message(message, *index))
                         .filter(|message| message["category"] == "user")
                         .collect::<Vec<_>>();
+                    attach_source_titles(
+                        session_store.home(),
+                        messages.iter_mut().chain(&mut leading_turn_users),
+                    );
                     Response::success(json!({
                         "source": "rollout_jsonl",
                         "tool_source": tool_source,
+                        "read_revision": read_revision,
                         "repair_required": profile.ordinal_repair_required,
                         "statistics": profile.statistics,
                         "thread": {
@@ -8279,9 +10545,15 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                         }
                         _ => "rollout_jsonl",
                     };
-                    let messages = compact_web_message_page(&page.messages, page.start);
+                    let messages: Vec<_> = page
+                        .messages
+                        .iter()
+                        .enumerate()
+                        .map(|(i, message)| compact_web_message(message, page.start + i))
+                        .collect();
                     Response::success(json!({
                         "source": "rollout_jsonl_subagent",
+                        "parent_prompts": profile.parent_prompts.as_ref(),
                         "tool_source": tool_source,
                         "repair_required": profile.ordinal_repair_required,
                         "statistics": profile.statistics,
@@ -8413,8 +10685,16 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                     std::slice::from_ref(&message),
                 )
                 .ok();
-                let tool =
-                    displayed_tool(&message, typed_tools.as_ref(), tool_index as usize).cloned();
+                let tool = displayed_tool(&message, typed_tools.as_ref(), tool_index as usize)
+                    .cloned()
+                    .map(|tool| {
+                        let displayed = message
+                            .id
+                            .as_ref()
+                            .and_then(|id| typed_tools.as_ref()?.get(id))
+                            .unwrap_or(&message.tools);
+                        restore_rollout_image_output(tool, &message, displayed)
+                    });
                 let Some(tool) = tool else {
                     return Response::error(
                         "tool_content_not_found",
@@ -8532,6 +10812,7 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                 }
                 Response::success(json!({
                     "thread_id": thread_id,
+                    "subagents": session_store.subagent_progress(&activity),
                     "activity": activity,
                 }))
             }
@@ -8682,6 +10963,34 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                 })),
                 Err(error) => write_backend_error(error),
             }
+        }
+        Request::ThreadGoalClear { thread_id } => {
+            let resolved =
+                match resolve_write_target(Some(thread_id), session_store, selected_thread) {
+                    Ok(resolved) => resolved,
+                    Err(response) => return response,
+                };
+            let id = resolved.thread.id;
+            if let Err(response) = require_owned_thread_writer(write_backend, &id) {
+                return response;
+            }
+            let current =
+                match write_backend.app_server_rpc("thread/goal/get", json!({"threadId": id})) {
+                    Ok(current) => current,
+                    Err(error) => return write_backend_error(error),
+                };
+            if !current["goal"].is_null() {
+                if current["goal"]["status"] != "paused" {
+                    return Response::error("goal_not_paused", "Pause the goal before deleting it");
+                }
+                if let Err(error) = write_backend.app_server_rpc(
+                    "thread/goal/clear",
+                    json!({"threadId": id, "origin": "user"}),
+                ) {
+                    return write_backend_error(error);
+                }
+            }
+            Response::success(json!({"action": "thread_goal_clear", "thread_id": id, "goal": null}))
         }
         Request::ThreadGoalSet {
             thread_id,
@@ -8892,6 +11201,7 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
             }))
         }
         Request::ThreadForkStart {
+            worktree,
             thread_id,
             last_turn_id,
         } => {
@@ -8947,7 +11257,7 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                         Request::ThreadFork {
                             thread_id,
                             last_turn_id,
-                            worktree: true,
+                            worktree: worktree.unwrap_or(true),
                         },
                         &worker_state,
                     );
@@ -9189,14 +11499,13 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                 Ok(resolved) => resolved.thread,
                 Err(response) => return response,
             };
-            let read = match write_backend.app_server_rpc(
-                "thread/read",
-                json!({"threadId": thread_id, "includeTurns": true}),
-            ) {
-                Ok(read) => read,
+            // Only status is needed. Full transcripts with inline images can
+            // exceed the transport limit before thread/fork is ever invoked.
+            let turn = match find_server_turn(write_backend, &thread_id, &last_turn_id, "notLoaded") {
+                Ok(turn) => turn,
                 Err(error) => return write_backend_error(error),
             };
-            if !fork_turn_is_completed(&read, &last_turn_id) {
+            if !fork_turn_is_completed(turn.as_ref()) {
                 return Response::error(
                     "fork_turn_not_ready",
                     "the selected turn must exist and be completed before forking",
@@ -9211,7 +11520,7 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                 "lastTurnId": last_turn_id,
                 "cwd": prepared.cwd,
                 "ephemeral": false,
-                "excludeTurns": false,
+                "excludeTurns": true,
                 "deferGoalContinuation": true,
             });
             let result = match write_backend.app_server_rpc("thread/fork", params) {
@@ -9364,7 +11673,7 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                     "temporary thread and submission identifiers must be non-empty and bounded",
                 );
             }
-            let input = match prepared_composer_input(session_store.home(), &text, &attachments) {
+            let input = match prepared_composer_input(session_store.home(), &text, &attachments, &MessageOrigin::default()) {
                 Ok(input) => input,
                 Err(response) => return response,
             };
@@ -9398,6 +11707,21 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                 })),
                 Err(error) => write_backend_error(error),
             }
+        }
+        Request::ThreadApprovalMode { thread_id, mode } => {
+            if write_backend.thread_writer_state(&thread_id) != ThreadWriterState::Owned {
+                return Response::error("thread_writer_not_owned", "Open a writable session first");
+            }
+            if let Some(mode) = mode {
+                if let Err(error) = write_backend.app_server_rpc(
+                    "thread/settings/update", mode.settings(&thread_id),
+                ) {
+                    return write_backend_error(error);
+                }
+            }
+            Response::success(json!({
+                "thread_id": thread_id, "mode": mode.or_else(|| write_backend.approval_mode(&thread_id))
+            }))
         }
         Request::ThreadSettingsUpdate {
             thread_id,
@@ -9692,6 +12016,46 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                 Err(error) => Response::error("app_server_restart_failed", error.to_string()),
             }
         }
+        Request::ThreadPriority => match collect_server_pages(
+            write_backend,
+            "thread/list",
+            json!({
+                "limit": 100, "archived": false, "useStateDbOnly": true,
+                "sourceKinds": ["cli", "vscode", "exec", "appServer", "unknown"],
+                "sortKey": "updated_at", "sortDirection": "desc",
+            }),
+            priority_row,
+        ) {
+            Ok(rows) => {
+                let (unread, threads): (Vec<_>, Vec<_>) = rows.into_iter()
+                    .partition(|row| row["priority"] == "unread");
+                Response::success(json!({ "threads": threads, "unread": unread }))
+            }
+            Err(error) => write_backend_error(error),
+        },
+        Request::ThreadMarkRead { thread_id, revision } => {
+            match write_backend.app_server_rpc("thread/readState/update", json!({
+                "threadId": thread_id, "expectedRevision": revision,
+                "operation": { "type": "read" }
+            })) {
+                Ok(result) => Response::success(result),
+                Err(error) => write_backend_error(error),
+            }
+        }
+        Request::PinLayoutSet { layout } => update_pin_layout(session_store.home(), |saved| {
+            saved.hide_pinned = layout.hide_pinned;
+            saved.show_priority = layout.show_priority;
+            saved.show_projects = layout.show_projects;
+            saved.show_scheduled = layout.show_scheduled;
+            saved.show_unread = layout.show_unread;
+        }),
+        Request::ProjectPin { project_path, pinned } => update_pin_layout(session_store.home(), |saved| {
+            saved.pinned_projects.retain(|p| *p != project_path);
+            if pinned {
+                saved.pinned_projects.push(project_path);
+                saved.show_projects = true;
+            }
+        }),
         Request::ThreadPins => match pinned_thread_ids(write_backend) {
             Ok(thread_ids) => {
                 let project_index = app_server_project_index(
@@ -9717,6 +12081,7 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                             "source": thread.source,
                             "archived": thread.archived,
                             "pinned": true,
+                            "compressed": thread.rollout_path.to_string_lossy().ends_with(".jsonl.zst"),
                             "project_path": project_path,
                         }));
                     }
@@ -9724,6 +12089,10 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                 Response::success(json!({
                     "available": true,
                     "section_id": PINNED_THREAD_SECTION_ID,
+                    "automations": pin_automations(session_store.home()).ok(),
+                    "layout": fs::read(session_store.home().join("bridge/pin-layout.json")).ok()
+                        .and_then(|data| serde_json::from_slice::<codex_bridge::PinLayout>(&data).ok())
+                        .unwrap_or_default(),
                     "thread_ids": thread_ids,
                     "threads": threads,
                 }))
@@ -9836,6 +12205,7 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
             }
         }
         Request::Send {
+            origin,
             thread_id,
             text,
             submission_id,
@@ -9846,13 +12216,19 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                 Ok(resolved) => resolved,
                 Err(response) => return response,
             };
-            let mut input = match prepared_composer_input(session_store.home(), &text, &attachments)
+            let mut input = match prepared_composer_input(session_store.home(), &text, &attachments, &origin)
             {
                 Ok(input) => input,
                 Err(response) => return response,
             };
-            let pending_text = pending_input_summary(&text, &attachments);
-            append_composer_skills(write_backend, &resolved.thread.cwd, &text, &mut input);
+            let summary = pending_input_summary(&text, &attachments);
+            let pending_text = origin.input_for(&summary);
+            append_composer_skills(
+                write_backend,
+                &resolved.thread.cwd,
+                &text,
+                &mut input,
+            );
             let starts_if_idle = ensure_delivery
                 || matches!(
                     write_backend.thread_writer_state(&resolved.thread.id),
@@ -9866,6 +12242,7 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                     &resolved,
                     &input,
                     EmptyThreadSubmission {
+                        origin: &origin,
                         text: &pending_text,
                         action: EmptyThreadAction::Queue,
                         id: submission_id.as_deref(),
@@ -9882,8 +12259,12 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                 Ok(result) => result,
                 Err(message) => return Response::error("invalid_submission_id", message),
             };
+            if is_new {
+                pending_messages.remember_input(&pending_id, &input);
+            }
             if !is_new {
-                let entry = wait_for_pending_submission(pending_messages, &pending_id)
+                let entry = pending_messages
+                    .get(&pending_id)
                     .expect("existing pending entry");
                 if entry.status == "failed" {
                     return Response::error(
@@ -9893,15 +12274,13 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                             .unwrap_or_else(|| "submission failed".to_owned()),
                     );
                 }
-                if entry.status == "queueing" {
-                    return Response::error(
-                        "submission_in_progress",
-                        "the submission is still being processed; retry with the same ID",
-                    );
-                }
                 return Response::success(json!({
                     "action": "send",
                     "status": entry.status,
+                    "turn_id": entry.turn_id,
+                    "queue_ahead": entry.queued_submission_id.as_deref().filter(|_| entry.status == "queued").and_then(|id| queued_messages_ahead(write_backend, &resolved.thread.id, id)),
+                    "submission_kind": if entry.status == "queued" { "queue" } else { "new_turn" },
+                    "current_turn": send_current_turn_snapshot(session_store, write_backend, &resolved.thread.id, entry.turn_id.as_deref()),
                     "pending_id": pending_id,
                     "thread_id": resolved.thread.id,
                     "target": resolved.method,
@@ -9933,9 +12312,18 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                         }
                         "queued"
                     };
+                    let current_turn = send_current_turn_snapshot(
+                        session_store,
+                        write_backend,
+                        &resolved.thread.id,
+                        receipt.started_turn_id.as_deref(),
+                    );
                     Response::success(json!({
                         "action": "send",
                         "status": status,
+                        "queue_ahead": (status == "queued").then(|| queued_messages_ahead(write_backend, &resolved.thread.id, &receipt.queued_submission_id)).flatten(),
+                        "submission_kind": if status == "queued" { "queue" } else { "new_turn" },
+                        "current_turn": current_turn,
                         "pending_id": pending_id,
                         "thread_id": resolved.thread.id,
                         "target": resolved.method,
@@ -9950,6 +12338,11 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                                 queued.into_iter().find(|entry| entry.id == pending_id)
                             {
                                 if let Some(queue_id) = entry.queued_submission_id {
+                                    let ahead = queued_messages_ahead(
+                                        write_backend,
+                                        &resolved.thread.id,
+                                        &queue_id,
+                                    );
                                     pending_messages.finish_queue(&pending_id, queue_id);
                                     spawn_reliable_queue_delivery(
                                         Arc::clone(&state.write_backend),
@@ -9960,8 +12353,10 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                                     );
                                     return Response::success(json!({
                                         "action": "send", "status": "queued", "pending_id": pending_id,
+                                        "submission_kind": "queue",
+                                        "current_turn": send_current_turn_snapshot(session_store, write_backend, &resolved.thread.id, None),
                                         "thread_id": resolved.thread.id, "target": resolved.method,
-                                        "delivery": "automatic", "recovered": true,
+                                        "delivery": "automatic", "recovered": true, "queue_ahead": ahead,
                                     }));
                                 }
                             }
@@ -9977,7 +12372,7 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                         && attachments.is_empty()
                         && !ensure_delivery
                     {
-                        match write_backend.queue_message_via_cli(&resolved.thread.id, &text) {
+                        match write_backend.queue_message_via_cli(&resolved.thread.id, &origin.input_for(&text)) {
                             Ok(backend) => {
                                 pending_messages.finish(&pending_id, "queued", None);
                                 Response::success(json!({
@@ -10007,6 +12402,8 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
             }
         }
         Request::Steer {
+            keep_task,
+            origin,
             thread_id,
             text,
             submission_id,
@@ -10016,13 +12413,38 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                 Ok(resolved) => resolved,
                 Err(response) => return response,
             };
-            let mut input = match prepared_composer_input(session_store.home(), &text, &attachments)
+            let summary = pending_input_summary(&text, &attachments);
+            let pending_text = origin.input_for(&summary);
+            if let Some(entry) = submission_id
+                .as_deref()
+                .and_then(|id| pending_messages.get(id))
+            {
+                if !entry.matches_submission(&resolved.thread.id, &pending_text, "steer") {
+                    return Response::error(
+                        "invalid_submission_id",
+                        "submission_id is already used by a different message",
+                    );
+                }
+                return Response::success(json!({
+                    "action": "steer", "status": entry.status,
+                    "pending_id": entry.id, "thread_id": entry.thread_id,
+                    "error": entry.error, "replayed": true,
+                }));
+            }
+            let mut input = match prepared_composer_input(session_store.home(), &text, &attachments, &origin)
             {
                 Ok(input) => input,
                 Err(response) => return response,
             };
-            let pending_text = pending_input_summary(&text, &attachments);
-            append_composer_skills(write_backend, &resolved.thread.cwd, &text, &mut input);
+            if keep_task && origin.source_thread_id.is_none() && !text.trim().is_empty() {
+                add_task_notice(&mut input);
+            }
+            append_composer_skills(
+                write_backend,
+                &resolved.thread.cwd,
+                &text,
+                &mut input,
+            );
             if let Err(response) = require_owned_thread_writer(write_backend, &resolved.thread.id) {
                 return response;
             }
@@ -10034,6 +12456,7 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                     &resolved,
                     &input,
                     EmptyThreadSubmission {
+                        origin: &origin,
                         text: &pending_text,
                         action: EmptyThreadAction::Steer,
                         id: submission_id.as_deref(),
@@ -10063,6 +12486,9 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                 Ok(result) => result,
                 Err(message) => return Response::error("invalid_submission_id", message),
             };
+            if is_new {
+                pending_messages.remember_input(&pending_id, &input);
+            }
             if !is_new {
                 let entry = pending_messages
                     .get(&pending_id)
@@ -10076,7 +12502,15 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                     "replayed": true,
                 }));
             }
-            match write_backend.steer_via_app_server(&resolved.thread.id, &turn_id, &input) {
+            pending_messages.target(&pending_id, &turn_id);
+            if let Err(error) = pending_messages.persist_checked() {
+                pending_messages.finish(&pending_id, "failed", Some(error.to_string()));
+                return Response::error(
+                    "pending_journal_unavailable",
+                    "Could not durably record Steer before delivery",
+                );
+            }
+            match write_backend.steer_with_id(&resolved.thread.id, &turn_id, &input, Some(&pending_id)) {
                 Ok(backend) => {
                     pending_messages.accept(&pending_id, Some(turn_id));
                     Response::success(json!({
@@ -10096,9 +12530,33 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
             }
         }
         Request::AsyncQuestions { thread_id } => {
-            match list_async_questions(write_backend, &thread_id) {
-                Ok(questions) => Response::success(json!({"questions": questions})),
+            match list_async_items(write_backend, &thread_id) {
+                Ok((questions, notices)) => Response::success(
+                    json!({"questions": state.async_question_dismissals.filter(&thread_id, questions),
+                           "notices": state.async_question_dismissals.filter(&thread_id, notices)}),
+                ),
                 Err(error) => write_backend_error(error),
+            }
+        }
+        Request::AsyncQuestionDismiss { thread_id, item_id } => {
+            if thread_id.is_empty()
+                || thread_id.len() > 256
+                || item_id.is_empty()
+                || item_id.len() > 256
+            {
+                return Response::error(
+                    "invalid_request",
+                    "thread and question identifiers are required",
+                );
+            }
+            match state
+                .async_question_dismissals
+                .dismiss(&thread_id, &item_id)
+            {
+                Ok(()) => Response::success(
+                    json!({"thread_id": thread_id, "item_id": item_id, "dismissed": true}),
+                ),
+                Err(error) => Response::error("dismissal_unavailable", error.to_string()),
             }
         }
         Request::AsyncQuestionReply {
@@ -10111,8 +12569,10 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
             if let Err(response) = require_owned_thread_writer(write_backend, &thread_id) {
                 return response;
             }
-            let questions = match list_async_questions(write_backend, &thread_id) {
-                Ok(questions) => questions,
+            let questions = match list_async_items(write_backend, &thread_id) {
+                Ok((questions, _)) => state
+                    .async_question_dismissals
+                    .filter(&thread_id, questions),
                 Err(error) => return write_backend_error(error),
             };
             let Some(question) = questions.iter().find(|entry| {
@@ -10180,6 +12640,40 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                 _ => Response::error("invalid_reply_mode", "Use steer or new_turn"),
             }
         }
+        Request::AudioBackendSelect { backend } => {
+            let available = match backend.as_str() {
+                "auto" => true,
+                "whisper_cpp" => state.whisper.is_some(),
+                "whiskey_asr" => state.whiskey.is_some(),
+                _ => false,
+            };
+            if !available {
+                return Response::error(
+                    "invalid_audio_backend",
+                    "the selected audio backend is not configured",
+                );
+            }
+            let persisted = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&state.audio_backend_path)
+                .and_then(|mut file| file.write_all(backend.as_bytes()));
+            if let Err(error) = persisted {
+                return Response::error("audio_backend_save_failed", error.to_string());
+            }
+            if let Ok(mut selected) = state.audio_backend.write() {
+                *selected = backend.clone();
+            }
+            let capabilities = refresh_server_capabilities(state);
+            Response::success(json!({
+                "action": "audio_backend_select",
+                "backend": backend,
+                "capabilities": capabilities,
+                "managed_services": managed_services_snapshot(state),
+            }))
+        }
         Request::AudioTranscribe { thread_id, audio } => {
             let decoded_bytes = BASE64_STANDARD.decode(&audio.data).ok();
             let expected_bytes = usize::try_from(audio.samples_per_channel)
@@ -10201,12 +12695,13 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                 );
             }
             let native = app_server_audio_transcription_capability(state);
+            let selected_backend = selected_audio_backend(state);
             let native_enabled = native
                 .get("enabled")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let mut native_error = None;
-            if native_enabled {
+            if selected_backend == "auto" && native_enabled {
                 match write_backend.transcribe_audio(&thread_id, &audio) {
                     Ok(text) if !text.trim().is_empty() => {
                         return Response::success(json!({
@@ -10225,7 +12720,40 @@ fn dispatch(request: Request, state: &BridgeState) -> Response {
                     Err(error) => native_error = Some(error),
                 }
             }
-            if let Some(config) = state.whisper.as_ref() {
+            if selected_backend == "whiskey_asr"
+                || (selected_backend == "auto" && state.whiskey.is_some())
+            {
+                let Some(config) = state.whiskey.as_ref() else {
+                    return Response::error(
+                        "audio_transcription_unavailable",
+                        "Whiskey is not configured",
+                    );
+                };
+                if !whiskey_is_ready(config) {
+                    return Response::error(
+                        "audio_transcription_unavailable",
+                        "the Whiskey ASR service is unavailable",
+                    );
+                }
+                return match transcribe_with_whiskey(config, &audio) {
+                    Ok(text) => Response::success(json!({
+                        "action": "audio_transcribe",
+                        "thread_id": thread_id,
+                        "text": text,
+                        "backend": "whiskey_asr",
+                    })),
+                    Err(error) => write_backend_error(error),
+                };
+            }
+            if selected_backend == "whisper_cpp"
+                || (selected_backend == "auto" && state.whisper.is_some())
+            {
+                let Some(config) = state.whisper.as_ref() else {
+                    return Response::error(
+                        "audio_transcription_unavailable",
+                        "Whisper is not configured",
+                    );
+                };
                 if !whisper_is_ready(config) {
                     return Response::error(
                         "audio_transcription_unavailable",
@@ -10378,6 +12906,7 @@ impl EmptyThreadAction {
 
 #[derive(Debug, Clone, Copy)]
 struct EmptyThreadSubmission<'a> {
+    origin: &'a MessageOrigin,
     text: &'a str,
     action: EmptyThreadAction,
     id: Option<&'a str>,
@@ -10414,22 +12943,42 @@ fn start_empty_thread_turn(
         let entry = pending_messages
             .get(&pending_id)
             .expect("existing pending entry");
+        if entry.status == "failed" {
+            return Response::error(
+                "submission_failed",
+                entry
+                    .error
+                    .unwrap_or_else(|| "submission failed".to_owned()),
+            );
+        }
+        if entry.turn_id.is_none() {
+            return Response::error(
+                "submission_in_progress",
+                "waiting for the first turn receipt",
+            );
+        }
         return Response::success(json!({
             "action": submission.action.response(),
             "status": entry.status,
+            "turn_id": entry.turn_id,
+            "submission_kind": "new_turn",
+            "current_turn": send_current_turn_snapshot(session_store, write_backend, &resolved.thread.id, entry.turn_id.as_deref()),
             "pending_id": pending_id,
             "thread_id": resolved.thread.id,
             "target": resolved.method,
             "replayed": true,
         }));
     }
-    match write_backend.start_turn(&resolved.thread.id, input, &pending_id) {
+    match write_backend.start_turn_from(&resolved.thread.id, input, &pending_id, submission.origin)
+    {
         Ok(receipt) => {
             pending_messages.accept(&pending_id, Some(receipt.turn_id.clone()));
             session_store.invalidate_summary_cache();
             Response::success(json!({
                 "action": submission.action.response(),
                 "status": "accepted",
+                "submission_kind": "new_turn",
+                "current_turn": send_current_turn_snapshot(session_store, write_backend, &resolved.thread.id, Some(&receipt.turn_id)),
                 "pending_id": pending_id,
                 "thread_id": resolved.thread.id,
                 "target": resolved.method,
@@ -10437,7 +12986,15 @@ fn start_empty_thread_turn(
                 "backend": receipt,
             }))
         }
-        Err(error) => {
+        Err(mut error) => {
+            if error.code == "app_server_rejected"
+                && error
+                    .message
+                    .ends_with(&format!("thread not found: {}", resolved.thread.id))
+            {
+                error.code = "empty_thread_closed";
+                error.message = format!("Session {} closed before its first turn. The message was not submitted. Create a new session to send it.", resolved.thread.id);
+            }
             pending_messages.finish(&pending_id, "failed", Some(error.message.clone()));
             write_backend_error(error)
         }
@@ -10715,6 +13272,36 @@ fn backend_error(error: anyhow::Error) -> Response {
     Response::error("rollout_store_error", format!("{error:#}"))
 }
 
+fn attach_source_titles<'a>(home: &Path, messages: impl Iterator<Item = &'a mut Value>) {
+    let mut attributed = messages
+        .filter(|message| message["source_thread_id"].is_string())
+        .peekable();
+    if attributed.peek().is_none() {
+        return;
+    }
+    let Ok(db) = Connection::open_with_flags(
+        home.join("state_5.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return;
+    };
+    let Ok(mut lookup) =
+        db.prepare("SELECT COALESCE(NULLIF(name,''), NULLIF(title,'')) FROM threads WHERE id=?1")
+    else {
+        return;
+    };
+    let mut titles = HashMap::new();
+    for message in attributed {
+        let id = message["source_thread_id"].as_str().unwrap();
+        let title = titles
+            .entry(id.to_owned())
+            .or_insert_with(|| lookup.query_row([id], |row| row.get::<_, String>(0)).ok());
+        if let Some(title) = title {
+            message["source_thread_title"] = json!(title);
+        }
+    }
+}
+
 fn compact_web_message(message: &ThreadMessage, message_index: usize) -> Value {
     let mut content = Vec::new();
     let mut has_visible_text = false;
@@ -10889,7 +13476,7 @@ fn compact_web_message(message: &ThreadMessage, message_index: usize) -> Value {
         ("assistant", _) => "assistant",
         _ => "context",
     };
-    json!({
+    let mut view = json!({
         "timestamp": message.timestamp,
         "id": message.id,
         "turn_id": message.turn_id,
@@ -10905,7 +13492,20 @@ fn compact_web_message(message: &ThreadMessage, message_index: usize) -> Value {
             .enumerate()
             .map(|(tool_index, tool)| compact_tool_summary(tool, tool_index))
             .collect::<Vec<_>>(),
-    })
+    });
+    if let Some(seconds) = message.tools_completed_at {
+        view["tools_completed_at_ms"] = json!(seconds * 1000);
+    }
+    if let Some(source) = &message.origin.source_thread_id {
+        view["source_thread_id"] = json!(source);
+        if let Some(parent) = &message.origin.parent_turn_id {
+            view["parent_turn_id"] = json!(parent);
+        }
+        if let Some(root) = &message.origin.root_turn_id {
+            view["root_turn_id"] = json!(root);
+        }
+    }
+    view
 }
 
 fn compact_web_message_page(messages: &[ThreadMessage], start: usize) -> Vec<Value> {
@@ -11098,7 +13698,7 @@ fn compact_tool_summary(tool: &ThreadToolCall, tool_index: usize) -> Value {
                     let (added, deleted) = change
                         .get("diff")
                         .and_then(Value::as_str)
-                        .map(patch_line_stats)
+                        .map(|diff| file_change_line_stats(change, diff))
                         .unwrap_or_default();
                     (additions + added, deletions + deleted)
                 })
@@ -11359,11 +13959,23 @@ fn patch_action_label(action: &str) -> &'static str {
     }
 }
 
+fn file_change_line_stats(change: &Value, diff: &str) -> (usize, usize) {
+    let lines = diff.lines().count();
+    match change.pointer("/kind/type").and_then(Value::as_str) {
+        Some("add") => (lines, 0),
+        Some("delete") => (0, lines),
+        _ => patch_line_stats(diff),
+    }
+}
+
 fn patch_line_stats(patch: &str) -> (usize, usize) {
+    let apply_patch = patch.trim_start().starts_with("*** Begin Patch");
     patch.lines().fold((0, 0), |(additions, deletions), line| {
-        if line.starts_with('+') && !line.starts_with("+++") {
+        if !apply_patch && (line.starts_with("+++ ") || line.starts_with("--- ")) {
+            (additions, deletions)
+        } else if line.starts_with('+') {
             (additions + 1, deletions)
-        } else if line.starts_with('-') && !line.starts_with("---") {
+        } else if line.starts_with('-') {
             (additions, deletions + 1)
         } else {
             (additions, deletions)
@@ -11519,7 +14131,13 @@ fn goal_objective(text: &str) -> Option<&str> {
     let body = &trimmed[opening_end + 1..];
     let context_end = body.find(CONTEXT_END)?;
     let context = &body[..context_end];
-    let objective_start = context.find(OBJECTIVE_START)? + OBJECTIVE_START.len();
+    // Newer continuation messages reference the objective separately.
+    // Keep their instructions inside the same disclosure as older goal updates.
+    let Some(start) = context.find(OBJECTIVE_START) else {
+        let body = context.trim();
+        return (!body.is_empty()).then_some(body);
+    };
+    let objective_start = start + OBJECTIVE_START.len();
     let objective_end = context[objective_start..].find(OBJECTIVE_END)? + objective_start;
     Some(&context[objective_start..objective_end])
 }
@@ -11761,6 +14379,8 @@ mod tests {
         });
         assert_eq!(super::async_question_reply_ids(&item), vec![id]);
         let message = ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
             timestamp: None,
             id: Some("reply".into()),
             turn_id: Some("turn-1".into()),
@@ -11792,6 +14412,23 @@ mod tests {
         assert_eq!(editable["turn_id"], "last");
         assert_eq!(editable["text"], "original");
         assert_eq!(editable["input"][1]["type"], "localImage");
+        assert_eq!(editable["can_retry_original"], true);
+        let mut with_output = page.clone();
+        with_output["data"][0]["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"agentMessage", "text":"partial output"}));
+        assert_eq!(
+            interrupted_prompt_from_turn_page(&with_output).unwrap()["can_retry_original"],
+            false,
+        );
+        let mut failed = page.clone();
+        failed["data"][0]["status"] = json!("failed");
+        let retry = interrupted_prompt_from_turn_page(&failed).unwrap();
+        assert_eq!(retry["can_retry_original"], true);
+        assert_eq!(retry["interrupted"], false);
+        failed["data"][0]["status"] = json!("inProgress");
+        assert!(interrupted_prompt_from_turn_page(&failed).is_none());
         let steered = json!({"data":[{"id":"last", "status":"interrupted", "itemsView":"full", "items":[prompt.clone(), prompt]}]});
         assert!(interrupted_prompt_from_turn_page(&steered).is_none());
         let annotated = json!({"data":[{"id":"last", "status":"interrupted", "itemsView":"full", "items":[{"type":"userMessage", "content":[{"type":"text", "text":"@file", "text_elements":[{"start":0,"end":5}]}]}]}]});
@@ -11800,6 +14437,26 @@ mod tests {
             &json!({"data":[{"id":"new", "status":"completed", "itemsView":"full", "items":[]}]})
         )
         .is_none());
+    }
+
+    #[test]
+    fn completed_prompt_rerun_preserves_original_attachments() {
+        let turn = json!({"id":"turn-a", "status":"completed", "itemsView":"full", "items":[
+            {"type":"userMessage", "content":[
+                {"type":"text", "text":"original"},
+                {"type":"localImage", "path":"/tmp/image.png"}
+            ]},
+            {"type":"userMessage", "content":[{"type":"text", "text":"later steer"}]}
+        ]});
+        let input = rerunnable_prompt_from_turn(&turn).unwrap();
+        assert_eq!(input[0]["text"], "original");
+        assert_eq!(input[1]["type"], "localImage");
+        let mut active = turn.clone();
+        active["status"] = json!("inProgress");
+        assert!(rerunnable_prompt_from_turn(&active).is_none());
+        let mut annotated = turn;
+        annotated["items"][0]["content"][0]["text_elements"] = json!([{"start":0,"end":4}]);
+        assert!(rerunnable_prompt_from_turn(&annotated).is_none());
     }
 
     #[test]
@@ -11848,14 +14505,10 @@ mod tests {
 
     #[test]
     fn permanent_fork_requires_the_exact_completed_turn() {
-        let thread = json!({"thread": {"turns": [
-            {"id": "done", "status": "completed"},
-            {"id": "active", "status": "inProgress"}
-        ]}});
-        assert!(fork_turn_is_completed(&thread, "done"));
-        assert!(!fork_turn_is_completed(&thread, "active"));
-        assert!(!fork_turn_is_completed(&thread, "missing"));
-        assert!(!fork_turn_is_completed(&json!({}), "done"));
+        assert!(fork_turn_is_completed(Some(&json!({"status":"completed"}))));
+        assert!(!fork_turn_is_completed(Some(&json!({"status":"inProgress"}))));
+        assert!(!fork_turn_is_completed(Some(&json!({"status":"interrupted"}))));
+        assert!(!fork_turn_is_completed(None));
     }
 
     fn fixture_store() -> SessionStore {
@@ -12023,7 +14676,16 @@ mod tests {
         let (bytes, filename) =
             read_workspace_download(&workspace, "output/firmware image.elf").unwrap();
         assert_eq!(bytes, b"firmware");
-        assert_eq!(filename, "firmware_image.elf");
+        assert_eq!(filename, "firmware image.elf");
+
+        fs::write(workspace.join("output/汉化 ROM 1.0.zip"), b"archive").unwrap();
+        let (_, unicode_filename) =
+            read_workspace_download(&workspace, "output/汉化 ROM 1.0.zip").unwrap();
+        assert_eq!(unicode_filename, "汉化 ROM 1.0.zip");
+        assert_eq!(
+            download_content_disposition(&unicode_filename).to_str().unwrap(),
+            "attachment; filename=\"___ROM_1.0.zip\"; filename*=UTF-8''%E6%B1%89%E5%8C%96%20ROM%201.0.zip"
+        );
 
         let absolute = fs::canonicalize(workspace.join("output/firmware image.elf")).unwrap();
         assert_eq!(
@@ -12041,7 +14703,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_download_rejects_escape_and_sixteen_mib_files() {
+    fn workspace_download_rejects_escape_and_oversized_files() {
         let root = unique_test_dir("workspace-download-boundaries");
         let workspace = root.join("workspace");
         fs::create_dir_all(&workspace).unwrap();
@@ -12061,7 +14723,7 @@ mod tests {
             );
         }
 
-        let oversized = workspace.join("sixteen-mib.bin");
+        let oversized = workspace.join("oversized.bin");
         let file = fs::File::create(&oversized).unwrap();
         file.set_len(MAX_DOWNLOAD_BYTES).unwrap();
         assert_eq!(
@@ -12069,6 +14731,114 @@ mod tests {
             FileDownloadFailure::TooLarge
         );
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn large_zip_is_downloadable_without_reading_it_for_preview() {
+        let root = unique_test_dir("large-zip-preview");
+        fs::create_dir_all(&root).unwrap();
+        let zip = root.join("translation.zip");
+        let file = fs::File::create(&zip).unwrap();
+        file.set_len(70 * 1024 * 1024).unwrap();
+        let (_, _, size) = resolve_workspace_download(&root, "translation.zip").unwrap();
+        assert_eq!(size, 70 * 1024 * 1024);
+        let preview = read_workspace_preview_with(&root, "translation.zip", |_| {
+            panic!("large binary preview must not load the file")
+        })
+        .unwrap();
+        assert_eq!(preview.kind, "unsupported");
+        assert_eq!(preview.mime_type, "application/zip");
+        assert_eq!(preview.size, size);
+        assert!(preview.bytes.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mp4_preview_uses_a_header_probe_even_for_large_files() {
+        let root = unique_test_dir("mp4-preview");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("recording.mp4");
+        let mut file = fs::File::create(&path).unwrap();
+        file.write_all(&[0, 0, 0, 24, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm'])
+            .unwrap();
+        let small = read_workspace_preview(&root, "recording.mp4").unwrap();
+        assert_eq!(small.kind, "video");
+        assert_eq!(small.mime_type, "video/mp4");
+        file.set_len(70 * 1024 * 1024).unwrap();
+        let large = read_workspace_preview_with(&root, "recording.mp4", |_| {
+            panic!("video preview must not load the whole file")
+        })
+        .unwrap();
+        assert_eq!(large.kind, "video");
+        assert_eq!(large.mime_type, "video/mp4");
+        assert!(large.bytes.is_empty());
+        let invalid = root.join("invalid.mp4");
+        fs::write(&invalid, b"not a video").unwrap();
+        assert_eq!(
+            read_workspace_preview(&root, "invalid.mp4").unwrap().kind,
+            "text"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn session_agents_follows_only_the_selected_workdir() {
+        let root = unique_test_dir("session-agents");
+        let child = root.join("nested");
+        fs::create_dir_all(&child).unwrap();
+        let read = |path: &Path| fs::read(path).map_err(|_| FileDownloadFailure::ReadFailed);
+        fs::write(root.join("AGENTS.md"), "# Original").unwrap();
+        assert_eq!(
+            read_session_agents(&root, None, read)
+                .unwrap()
+                .content
+                .as_deref(),
+            Some("# Original")
+        );
+        assert_eq!(
+            read_session_agents(&child, None, read).unwrap_err(),
+            FileDownloadFailure::FileNotFound
+        );
+        fs::write(child.join("agents.local.md"), "# Private").unwrap();
+        let local = read_session_agents(&child, None, read).unwrap();
+        assert_eq!(local.content.as_deref(), Some("# Private"));
+        assert_eq!(local.filename, "agents.local.md");
+        fs::write(child.join("agents.md"), "# New").unwrap();
+        let moved = read_session_agents(&child, None, read).unwrap();
+        assert_eq!(moved.kind, "markdown");
+        assert_eq!(moved.content.as_deref(), Some("# New"));
+        fs::write(child.join("Agents.Override.md"), "# Override").unwrap();
+        fs::write(child.join("CLAUDE.md"), "# Claude").unwrap();
+        fs::write(child.join("README.md"), "# Ignore").unwrap();
+        assert_eq!(
+            instruction_files(&child).unwrap(),
+            [
+                "Agents.Override.md",
+                "agents.md",
+                "agents.local.md",
+                "CLAUDE.md"
+            ]
+        );
+        assert_eq!(
+            read_session_agents(&child, None, read).unwrap().filename,
+            "Agents.Override.md"
+        );
+        assert_eq!(
+            read_session_agents(&child, Some("CLAUDE.md"), read)
+                .unwrap()
+                .content
+                .as_deref(),
+            Some("# Claude")
+        );
+        fs::remove_file(child.join("agents.md")).unwrap();
+        std::os::unix::fs::symlink(root.join("AGENTS.md"), child.join("AGENTS.md")).unwrap();
+        for excluded in ["AGENTS.md", "README.md", "../AGENTS.md"] {
+            assert_eq!(
+                read_session_agents(&child, Some(excluded), read).unwrap_err(),
+                FileDownloadFailure::FileNotFound
+            );
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -13061,6 +15831,47 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
     }
 
     #[test]
+    fn task_notice_stays_out_of_drafts_and_delivery_matching() {
+        let mut input = composer_input(Path::new("."), "adjust this", &[]).unwrap();
+        add_task_notice(&mut input);
+        assert!(input[0]["text"].as_str().unwrap().starts_with("<notice>"));
+        let wire = json!(input);
+        assert_eq!(queue_input_text(&wire).as_deref(), Some("adjust this"));
+        assert_eq!(restore_queued_input(Path::new("."), &wire).unwrap().0, "adjust this");
+    }
+
+    #[test]
+    fn notification_hints_preserve_delivery_and_user_input() {
+        for command in ["send", "steer"] {
+            for priority in ["normal", "low", "urgent"] {
+                let mut value = json!({"command": command, "text": "note", "priority": priority,
+                    "source_thread_id": "00000000-0000-4000-8000-000000000001"});
+                let mut request: Request = serde_json::from_value(value.clone()).unwrap();
+                annotate_notification(&mut request).unwrap();
+                let result = serde_json::to_value(request).unwrap();
+                assert_eq!(result["command"], command);
+                let text = result["text"].as_str().unwrap();
+                assert!(text.contains(priority) && text.ends_with("\nnote"));
+                value.as_object_mut().unwrap().remove("source_thread_id");
+                let mut user: Request = serde_json::from_value(value).unwrap();
+                assert_eq!(annotate_notification(&mut user), None);
+                assert_eq!(serde_json::to_value(user).unwrap()["text"], "note");
+            }
+        }
+    }
+
+    #[test]
+    fn delegated_image_only_submission_keeps_sender_in_queue_and_history_input() {
+        let id = "00000000-0000-4000-8000-000000000001";
+        let origin = MessageOrigin { source_thread_id: Some(id.into()), ..Default::default() };
+        let attachments = [ComposerAttachment::Image { url: "data:image/png;base64,AA==".into(), name: None }];
+        let input = prepared_composer_input(Path::new("."), "", &attachments, &origin).unwrap();
+        assert_eq!(delegation::parse(input[0]["text"].as_str().unwrap()), Some((id, String::new())));
+        let summary = queue_input_text(&json!(input)).unwrap();
+        assert_eq!(delegation::parse(&summary), Some((id, "[Image attachment]".into())));
+    }
+
+    #[test]
     fn native_queue_text_summarizes_multimodal_inputs() {
         assert_eq!(
             queue_input_text(&json!([
@@ -13075,9 +15886,61 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
     }
 
     #[test]
+    fn image_receipts_round_trip_without_inline_data() {
+        let home = unique_test_dir("receipt-images");
+        let root = pasted_text::image_home(&home);
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(3, 2).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let (id, _) = pasted_text::store_upload(&root, "test.png", bytes.get_ref(), None).unwrap();
+        let images = [ComposerAttachment::UploadedImage { id }];
+        let input = prepared_composer_input(&home, "", &images, &MessageOrigin::default()).unwrap();
+        assert_eq!(input[0]["type"], "localImage");
+        assert_eq!(input.len(), 1);
+        assert_eq!(restore_queued_input(&home, &json!(input)).unwrap().1, images);
+        assert_eq!(queue_input_text(&json!(input)).unwrap(), "[Image attachment]");
+        let (invalid, _) = pasted_text::store_upload(&root, "fake.png", b"invalid", None).unwrap();
+        for id in [invalid, "../".into(), "0".repeat(32)] {
+            assert!(pasted_text::image_path(&home, &id).is_err());
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn queued_input_restores_uploaded_file_pasted_text_and_image() {
+        let home = unique_test_dir("queued-attachment-restore");
+        fs::create_dir_all(&home).unwrap();
+        let (id, name) = pasted_text::store_upload(&home, "archive.bin", b"binary", None).unwrap();
+        let attachments = vec![
+            ComposerAttachment::File { id, name },
+            ComposerAttachment::PastedText {
+                id: "12345678-1234-1234-1234-123456789abc".to_owned(),
+                text: "large paste".to_owned(),
+            },
+            ComposerAttachment::Image {
+                url: "data:image/png;base64,AAAA".to_owned(),
+                name: None,
+            },
+        ];
+        let wrapped = pasted_text::materialize(&home, "inspect these", &attachments).unwrap();
+        let input = json!([
+            {"type":"text", "text":wrapped},
+            {"type":"image", "url":"data:image/png;base64,AAAA"}
+        ]);
+        let (text, restored) = restore_queued_input(&home, &input).unwrap();
+        assert_eq!(text, "inspect these");
+        assert_eq!(restored.len(), 3);
+        assert!(restored.iter().any(
+            |item| matches!(item, ComposerAttachment::File { name, .. } if name == "archive.bin")
+        ));
+        assert!(restored.iter().any(|item| matches!(item, ComposerAttachment::PastedText { text, .. } if text == "large paste")));
+        assert!(restored.iter().any(|item| matches!(item, ComposerAttachment::Image { url, .. } if url == "data:image/png;base64,AAAA")));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn composer_input_rejects_audio_that_was_not_transcribed() {
         let error = composer_input(
-            "",
+            Path::new("."), "",
             &[ComposerAttachment::Audio {
                 url: "data:audio/webm;codecs=opus;base64,AAAA".to_owned(),
                 name: Some("voice".to_owned()),
@@ -13277,6 +16140,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
         assert_eq!(entry.status, "queued");
 
         let message = |role: &str, text: &str| ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
             timestamp: None,
             id: None,
             turn_id: None,
@@ -13364,6 +16229,20 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
     }
 
     #[test]
+    fn priority_uses_the_page_receipt_and_active_flags() {
+        let mut thread = json!({"id":"one","status":{"type":"idle"}});
+        let receipts = json!({"one":{"firstUnread":{"type":"threadStart"}}});
+        assert!(priority_row(&thread, &Value::Null).is_none());
+        assert_eq!(priority_row(&thread, &receipts).unwrap()["priority"], "unread");
+        thread["status"] = json!({"type":"active"});
+        assert_eq!(priority_row(&thread, &Value::Null).unwrap()["priority"], "active");
+        thread["status"]["activeFlags"] = json!(["waitingOnUserInput"]);
+        assert_eq!(priority_row(&thread, &receipts).unwrap()["priority"], "waiting");
+        thread["ephemeral"] = json!(true);
+        assert!(priority_row(&thread, &receipts).is_none());
+    }
+
+    #[test]
     fn accepted_steer_remains_until_rollout_reconciliation() {
         let pending = PendingMessages::default();
         let (id, _) = pending
@@ -13377,6 +16256,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
         assert_eq!(entries[0].status, "accepted");
         assert_eq!(entries[0].turn_id.as_deref(), Some("turn-1"));
         let landed_without_turn_metadata = ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
             timestamp: None,
             id: None,
             turn_id: None,
@@ -13394,7 +16275,7 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
     }
 
     #[test]
-    fn accepted_steer_closes_after_its_turn_finishes_even_if_text_changes() {
+    fn accepted_steer_turn_end_requires_delivery_reconciliation() {
         let pending = PendingMessages::default();
         let (id, _) = pending
             .begin("thread-1", "follow-up", "steer", 12, None)
@@ -13402,6 +16283,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
         pending.accept(&id, Some("turn-1".to_owned()));
         let entry = pending.get(&id).unwrap();
         let final_message = ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
             timestamp: None,
             id: None,
             turn_id: Some("turn-1".to_owned()),
@@ -13431,6 +16314,122 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
     }
 
     #[test]
+    fn first_turn_receipt_survives_history_landing_before_acknowledgment() {
+        let pending = PendingMessages::default();
+        let (id, _) = pending
+            .begin("thread", "hello", "queue", -1, Some("first"))
+            .unwrap();
+        let mut delivered = pending.entries.write().unwrap().pop().unwrap();
+        delivered.status = "applied".into();
+        delivered.completed_at_ms = now_epoch_millis();
+        pending.completed.write().unwrap().push_back(delivered);
+        pending.accept(&id, Some("first-turn".into()));
+        let receipt = pending.get(&id).unwrap();
+        assert_eq!(receipt.status, "applied");
+        assert_eq!(receipt.turn_id.as_deref(), Some("first-turn"));
+        assert!(
+            !pending
+                .begin("thread", "hello", "queue", -1, Some("first"))
+                .unwrap()
+                .1
+        );
+    }
+
+    #[test]
+    fn pending_receipts_load_compact_and_expire_after_one_day() {
+        let directory = unique_test_dir("pending-receipt-ttl");
+        let path = directory.join("journal.json");
+        let pending = PendingMessages::load(path.clone()).unwrap();
+        let text = "中文".repeat(40);
+        for id in ["recent", "expired"] {
+            pending
+                .begin("thread", &text, "steer", -1, Some(id))
+                .unwrap();
+        }
+        let now = now_epoch_millis();
+        for mut entry in std::mem::take(&mut *pending.entries.write().unwrap()) {
+            entry.completed_at_ms = now;
+            if entry.id == "expired" {
+                entry.submitted_at_ms = now - SUBMISSION_RECEIPT_TTL_MS - 1;
+            }
+            pending.completed.write().unwrap().push_back(entry);
+        }
+        pending.persist_checked().unwrap();
+        let reloaded = PendingMessages::load(path).unwrap();
+        assert!(reloaded.get("expired").is_none());
+        assert_eq!(reloaded.get("recent").unwrap().text.chars().count(), 32);
+        assert!(
+            !reloaded
+                .begin("thread", &text, "steer", -1, Some("recent"))
+                .unwrap()
+                .1
+        );
+        assert!(reloaded
+            .begin("thread", "different", "steer", -1, Some("recent"))
+            .is_err());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn mixed_attachment_delivery_matches_only_the_same_body_and_counts() {
+        let sent = "Inspect\n[Image attachment]\n[File attachment]";
+        assert!(same_pending_input(sent, "Inspect\n[File attachment]\n[Image attachment]"));
+        assert!(same_pending_input("[Image attachment]\n[File attachment]",
+            "[File attachment]\n[Image attachment]"));
+        assert!(!same_pending_input(sent, "Other\n[File attachment]\n[Image attachment]"));
+        assert!(!same_pending_input(sent, "Inspect\n[Image attachment]"));
+        assert!(!same_pending_input(sent, "Inspect\n[Image attachment]\n[Image attachment]"));
+        assert!(!same_pending_input(sent, "[File attachment]\nInspect\n[Image attachment]"));
+    }
+
+    #[test]
+    fn saved_drafts_survive_restart_without_entering_delivery() {
+        let home = unique_test_dir("saved-drafts");
+        let path = home.join("bridge/pending-messages.json");
+        let draft = SavedDraft {
+            id: "draft-test".into(), thread_id: "example".into(), text: "later".into(),
+            attachments: vec![ComposerAttachment::UploadedImage { id: "example-image".into() }],
+        };
+        PendingMessages::load(path.clone()).unwrap()
+            .update_drafts(|items| items.push(draft.clone())).unwrap();
+        let loaded = PendingMessages::load(path.clone()).unwrap();
+        assert_eq!(*loaded.drafts.read().unwrap(), vec![draft]);
+        assert!(loaded.entries.read().unwrap().is_empty());
+        assert!(loaded.recovery_candidates().is_empty());
+        loaded.update_drafts(Vec::clear).unwrap();
+        assert!(PendingMessages::load(path).unwrap().drafts.read().unwrap().is_empty());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn pending_steer_journal_survives_restart_with_original_input() {
+        let home = unique_test_dir("pending-journal");
+        let path = home.join("bridge/pending-messages.json");
+        let first = PendingMessages::load(path.clone()).unwrap();
+        let (id, _) = first
+            .begin("thread-1", "follow-up", "steer", 12, None)
+            .unwrap();
+        let input = vec![json!({"type":"text","text":"follow-up"})];
+        first.remember_input(&id, &input);
+        first.target(&id, "turn-1");
+        first.accept(&id, Some("turn-1".to_owned()));
+        drop(first);
+
+        let recovered = PendingMessages::load(path.clone()).unwrap();
+        assert_eq!(recovered.recovery_candidates()[0].id, id);
+        assert_eq!(recovered.original_input(&id), Some(Value::Array(input)));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let (next_id, _) = recovered
+            .begin("thread-1", "another", "steer", 13, None)
+            .unwrap();
+        assert_ne!(id, next_id);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn accepted_steer_missing_from_an_aborted_turn_becomes_recoverable() {
         let pending = PendingMessages::default();
         let (id, _) = pending
@@ -13439,6 +16438,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
         pending.accept(&id, Some("turn-1".to_owned()));
         let entry = pending.get(&id).unwrap();
         let later_user = ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
             timestamp: None,
             id: None,
             turn_id: Some("turn-2".to_owned()),
@@ -13452,6 +16453,19 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
             std::slice::from_ref(&later_user),
             13
         ));
+        let mut unconfirmed = entry.clone();
+        unconfirmed.status = "delivery_unconfirmed".into();
+        assert!(accepted_steer_superseded(
+            &unconfirmed,
+            std::slice::from_ref(&later_user),
+            13
+        ));
+        pending.finish(
+            &id,
+            "failed",
+            Some("Target turn ended without confirmation".into()),
+        );
+        assert!(pending.recovery_candidates().is_empty());
         assert!(!accepted_steer_superseded(
             &entry,
             std::slice::from_ref(&later_user),
@@ -13476,6 +16490,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
         pending.accept(&id, Some("turn-1".to_owned()));
         let entry = pending.get(&id).unwrap();
         let landed = ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
             timestamp: None,
             id: None,
             turn_id: Some("turn-1".to_owned()),
@@ -13524,6 +16540,23 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
     }
 
     #[test]
+    fn native_queue_identity_wins_over_an_identical_history_prompt() {
+        let store = fixture_store();
+        let thread = store.list_threads(false).unwrap().remove(0);
+        let (_, history) = store.read_recent_messages(&thread.id, 10).unwrap().unwrap();
+        let prompt = history.iter().find(|m| m.role == "user").unwrap();
+        let text = thread_message_input_summary(prompt).unwrap();
+        let pending = PendingMessages::default();
+        let (id, _) = pending.begin(&thread.id, &text, "queue", -1, None).unwrap();
+        pending.finish_queue(&id, "still-queued".into());
+        let native = pending.get(&id).unwrap();
+        let visible = pending.reconcile(&store, vec![native], Some(&thread.id));
+        assert_eq!(visible.len(), 1);
+        assert_eq!(pending.get(&id).unwrap().status, "queued");
+        assert!(pending.completed.read().unwrap().is_empty());
+    }
+
+    #[test]
     fn app_server_queue_reconciliation_preserves_server_id_and_removes_cancelled_entries() {
         let pending = PendingMessages::default();
         let (local_id, _) = pending
@@ -13541,8 +16574,16 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
             turn_id: None,
             after_message_index: -1,
             error: None,
+            completed_at_ms: 0,
+            submitted_at_ms: 0,
         }];
         let store = fixture_store();
+        let mut native = queued.clone();
+        native[0].id = "native-alias".to_owned();
+        assert_eq!(
+            pending.merged_queue_ids("thread-1", &native),
+            HashSet::from([local_id.clone(), "native-alias".to_owned()])
+        );
         let entries = pending.reconcile(&store, queued, Some("thread-1"));
         assert_eq!(entries.len(), 1);
         assert_eq!(
@@ -13568,6 +16609,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
                 turn_id: None,
                 after_message_index: -1,
                 error: None,
+                completed_at_ms: 0,
+                submitted_at_ms: 0,
             }],
             Some("thread-1"),
         );
@@ -13587,6 +16630,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
                 turn_id: None,
                 after_message_index: -1,
                 error: None,
+                completed_at_ms: 0,
+                submitted_at_ms: 0,
             }],
             Some("thread-1"),
         );
@@ -13919,7 +16964,6 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
             "submit-spin",
             "codex-bridge.language.v1",
             "id=\"sendModeToggle\"",
-            "toggleSendModeAndKeepFocus",
             "preloadExpandedProjectThreads",
             "codex-bridge.expanded-projects.v1",
             "codex-bridge.browser-notifications.v1",
@@ -13938,7 +16982,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
             "command_action_count",
             "diff-line",
             "fileChange",
-            ".outbox-item.submitting .message-body",
+            ".outbox-item.submitting:not(.handoff) .message-body",
+            ".delivery-signal",
             "outbox-mode",
             "border: 1px dashed",
             "classList.add(\"focused\", \"input-focused\")",
@@ -13980,6 +17025,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
     #[test]
     fn web_message_summary_folds_injected_and_binary_content() {
         let message = ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
             timestamp: None,
             id: Some("m1".into()),
             turn_id: Some("turn-1".into()),
@@ -14005,6 +17052,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
     #[test]
     fn attachment_only_user_prompt_remains_visible_after_turn_completion() {
         let user = ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
             timestamp: None,
             id: Some("image-only".into()),
             turn_id: Some("turn-image".into()),
@@ -14016,6 +17065,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
             tools: Vec::new(),
         };
         let final_answer = ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
             timestamp: None,
             id: Some("final".into()),
             turn_id: Some("turn-image".into()),
@@ -14033,6 +17084,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
     #[test]
     fn web_tool_summary_keeps_arguments_and_output_lazy() {
         let message = ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
             timestamp: None,
             id: Some("m1".into()),
             turn_id: Some("turn-1".into()),
@@ -14061,6 +17114,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
     #[test]
     fn web_tool_summary_marks_images_without_exposing_the_payload() {
         let message = ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
             timestamp: None,
             id: Some("m-image".into()),
             turn_id: Some("turn-image".into()),
@@ -14083,6 +17138,138 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
         assert_eq!(compact["tools"][0]["has_image"], true);
         assert_eq!(compact["tools"][0]["image_path"], "/workspace/image.png");
         assert!(!encoded.contains("private-image-data"));
+    }
+
+    #[test]
+    fn typed_image_tool_can_use_its_recorded_rollout_output() {
+        let path = "/workspace/image.png";
+        let output = json!([{"type":"input_image","image_url":"data:image/png;base64,YQ=="}]);
+        let message = ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
+            timestamp: None,
+            id: Some("m-image".into()),
+            turn_id: Some("turn-image".into()),
+            role: "assistant".into(),
+            phase: Some("commentary".into()),
+            content: Vec::new(),
+            tools: vec![ThreadToolCall {
+                call_id: "wrapped:0".into(),
+                name: "view_image".into(),
+                status: "completed".into(),
+                input: json!({"path":path}),
+                output: Some(output.clone()),
+                has_image: true,
+            }],
+        };
+        let typed = ThreadToolCall {
+            call_id: "typed-image".into(),
+            name: "view_image".into(),
+            status: "completed".into(),
+            input: json!({"path":path}),
+            output: None,
+            has_image: true,
+        };
+        assert_eq!(
+            restore_rollout_image_output(typed, &message, &message.tools).output,
+            Some(output)
+        );
+    }
+
+    #[test]
+    fn restores_single_recorded_image_for_a_computed_path() {
+        let image = json!({"type":"input_image","image_url":"data:image/png;base64,YQ=="});
+        let view = ThreadToolCall {
+            call_id: "typed-image".into(),
+            name: "view_image".into(),
+            status: "completed".into(),
+            input: json!({"path":"/tmp/example/sweep.png"}),
+            output: None,
+            has_image: true,
+        };
+        let mut message = ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
+            timestamp: None,
+            id: None,
+            turn_id: None,
+            phase: None,
+            role: "assistant".into(),
+            content: vec![],
+            tools: vec![ThreadToolCall {
+                call_id: "wrapper:1".into(),
+                input: json!({"request":"{path:dir + '/sweep.png'}"}),
+                output: Some(json!([{"type":"input_text","text":"done"}, image])),
+                ..view.clone()
+            }],
+        };
+        let displayed = std::slice::from_ref(&view);
+        assert_eq!(
+            restore_rollout_image_output(view.clone(), &message, displayed).output,
+            Some(json!([image]))
+        );
+        let another_view = ThreadToolCall {
+            call_id: "other".into(),
+            ..view.clone()
+        };
+        assert!(restore_rollout_image_output(
+            view.clone(),
+            &message,
+            &[view.clone(), another_view]
+        )
+        .output
+        .is_none());
+        message.tools[0].input = json!({"path":"/tmp/example/different.png"});
+        assert!(
+            restore_rollout_image_output(view.clone(), &message, displayed)
+                .output
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn restores_each_loop_image_to_its_own_displayed_call() {
+        let views: Vec<ThreadToolCall> = (0..3)
+            .map(|i| ThreadToolCall {
+                call_id: format!("view-{i}"),
+                name: "view_image".into(),
+                status: "completed".into(),
+                input: json!({"path":format!("/workspace/{i}.png")}),
+                output: None,
+                has_image: true,
+            })
+            .collect();
+        let images: Vec<Value> = (0..3)
+            .map(|i| json!({"type":"input_image","image_url":format!("data:image/png;base64,{i}")}))
+            .collect();
+        let mut parts = vec![json!({"type":"input_text","text":"completed"})];
+        parts.extend(images.clone());
+        let message = ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
+            timestamp: None,
+            id: None,
+            turn_id: None,
+            role: "assistant".into(),
+            phase: None,
+            content: vec![],
+            tools: vec![ThreadToolCall {
+                input: json!({"request":"{path:p+f}"}),
+                output: Some(json!(parts)),
+                ..views[0].clone()
+            }],
+        };
+        for (view, image) in views.iter().zip(images) {
+            assert_eq!(
+                restore_rollout_image_output(view.clone(), &message, &views).output,
+                Some(json!([image]))
+            );
+        }
+        assert!(
+            restore_rollout_image_output(views[0].clone(), &message, &views[..2])
+                .output
+                .is_none()
+        );
     }
 
     #[test]
@@ -14121,6 +17308,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
             has_image: true,
         };
         let message = ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
             timestamp: None,
             id: Some("message-1".into()),
             turn_id: None,
@@ -14189,6 +17378,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
     fn completed_turn_page_defers_intermediate_content_and_tools() {
         let messages = vec![
             ThreadMessage {
+                tools_completed_at: None,
+                origin: Default::default(),
                 timestamp: None,
                 id: Some("user".into()),
                 turn_id: Some("turn-1".into()),
@@ -14198,6 +17389,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
                 tools: Vec::new(),
             },
             ThreadMessage {
+                tools_completed_at: None,
+                origin: Default::default(),
                 timestamp: None,
                 id: Some("progress".into()),
                 turn_id: Some("turn-1".into()),
@@ -14214,6 +17407,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
                 }],
             },
             ThreadMessage {
+                tools_completed_at: None,
+                origin: Default::default(),
                 timestamp: None,
                 id: Some("final".into()),
                 turn_id: Some("turn-1".into()),
@@ -14237,6 +17432,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
     fn context_compaction_stays_visible_in_a_deferred_completed_turn() {
         let messages = vec![
             ThreadMessage {
+                tools_completed_at: None,
+                origin: Default::default(),
                 timestamp: None,
                 id: Some("user".into()),
                 turn_id: Some("turn-compact".into()),
@@ -14246,6 +17443,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
                 tools: Vec::new(),
             },
             ThreadMessage {
+                tools_completed_at: None,
+                origin: Default::default(),
                 timestamp: None,
                 id: Some("compact-1".into()),
                 turn_id: Some("turn-compact".into()),
@@ -14259,6 +17458,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
                 tools: Vec::new(),
             },
             ThreadMessage {
+                tools_completed_at: None,
+                origin: Default::default(),
                 timestamp: None,
                 id: Some("final".into()),
                 turn_id: Some("turn-compact".into()),
@@ -14280,6 +17481,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
     fn completed_turn_page_keeps_image_tool_summaries_visible() {
         let messages = vec![
             ThreadMessage {
+                tools_completed_at: None,
+                origin: Default::default(),
                 timestamp: None,
                 id: Some("image-progress".into()),
                 turn_id: Some("turn-image".into()),
@@ -14296,6 +17499,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
                 }],
             },
             ThreadMessage {
+                tools_completed_at: None,
+                origin: Default::default(),
                 timestamp: None,
                 id: Some("final".into()),
                 turn_id: Some("turn-image".into()),
@@ -14503,6 +17708,41 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
     }
 
     #[test]
+    fn app_server_added_file_counts_raw_content_as_additions() {
+        let tool = typed_thread_tool(&json!({
+            "type":"fileChange",
+            "id":"patch-add",
+            "status":"completed",
+            "changes":[{
+                "path":"README.md",
+                "kind":{"type":"add"},
+                "diff":"# New file\n- bullet\n+ literal plus\nordinary"
+            }]
+        }))
+        .unwrap();
+        let compact = compact_tool_summary(&tool, 0);
+        assert_eq!(compact["additions"], 4);
+        assert_eq!(compact["deletions"], 0);
+        assert_eq!(
+            patch_line_stats("*** Begin Patch\n*** Add File: a.txt\n+one\n+++two\n*** End Patch"),
+            (2, 0)
+        );
+    }
+
+    #[test]
+    fn app_server_deleted_file_counts_raw_content_as_deletions() {
+        let change = json!({"kind":{"type":"delete"}});
+        assert_eq!(
+            file_change_line_stats(&change, "+ literal plus\n- bullet\nordinary"),
+            (0, 3)
+        );
+        assert_eq!(
+            patch_line_stats("--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new"),
+            (1, 1)
+        );
+    }
+
+    #[test]
     fn multi_file_change_summary_exposes_paths_without_eager_tool_details() {
         let tool = typed_thread_tool(&json!({
             "type":"fileChange",
@@ -14546,6 +17786,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
     #[test]
     fn file_wrapper_keeps_the_actual_request_visible() {
         let message = ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
             timestamp: None,
             id: None,
             turn_id: None,
@@ -14566,6 +17808,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
     #[test]
     fn uploaded_binary_file_is_a_history_attachment_card() {
         let message = ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
             timestamp: None,
             id: None,
             turn_id: None,
@@ -14590,6 +17834,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
     #[test]
     fn file_wrapper_and_image_parts_are_one_attachment() {
         let message = ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
             timestamp: None,
             id: None,
             turn_id: None,
@@ -14617,6 +17863,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
     #[test]
     fn pasted_text_wrapper_is_a_user_attachment_without_inline_contents() {
         let message = ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
             timestamp: None,
             id: None,
             turn_id: None,
@@ -14639,6 +17887,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
     #[test]
     fn memory_citation_is_folded_without_hiding_surrounding_markdown() {
         let message = ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
             timestamp: None,
             id: None,
             turn_id: None,
@@ -14666,6 +17916,8 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
     #[test]
     fn goal_wrapper_is_a_collapsed_non_user_message() {
         let message = ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
             timestamp: None,
             id: None,
             turn_id: None,
@@ -14689,6 +17941,27 @@ HTTPS_PROXY = "http://127.0.0.1:7897"
         );
         assert!(!encoded.contains("123456"));
         assert!(!encoded.contains("private injected rules"));
+    }
+
+    #[test]
+    fn continuation_without_inline_objective_uses_goal_disclosure() {
+        let body = "Continue working toward the active thread goal.\n\nBudget:\n- Tokens used: 100";
+        let message = ThreadMessage {
+            tools_completed_at: None,
+            origin: Default::default(),
+            timestamp: None,
+            id: None,
+            turn_id: None,
+            role: "developer".into(),
+            phase: None,
+            content: vec![json!({"type": "input_text", "text": format!(
+                "<codex_internal_context source=\"goal\">{body}</codex_internal_context>"
+            )})],
+            tools: Vec::new(),
+        };
+        let compact = compact_web_message(&message, 1);
+        assert_eq!(compact["goal_trigger"], true);
+        assert_eq!(compact["content"], json!([{"kind":"goal","text":body}]));
     }
 
     #[test]

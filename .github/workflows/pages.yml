@@ -39,12 +39,12 @@ jobs:
           rustup target add wasm32-unknown-unknown
           CARGO_INCREMENTAL=0 cargo test --locked -p codex-bridge-demo
           CARGO_INCREMENTAL=0 cargo build --locked --release --target wasm32-unknown-unknown -p codex-bridge-demo
+          npm ci --prefix web-ui
           npm --prefix web-ui run test:demo-wasm
       - name: Build Pages site and interactive demo
         run: |
           mkdir -p _site
           cp -R docs/. _site/
-          npm ci --prefix web-ui
           VITE_CODEX_BRIDGE_DEMO=1 npm --prefix web-ui run build -- \
             --base /codex-bridge/demo/ --outDir ../_site/demo
           test -s _site/demo/codex_bridge_demo.wasm

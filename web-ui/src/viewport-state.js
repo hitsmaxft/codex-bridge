@@ -33,6 +33,17 @@ export function messageIdentity(message) {
   return id ? `id:${id}` : `index:${message?.message_index ?? "unknown"}`;
 }
 
+export function silentAssistantFinal(message) {
+  if (message?.role !== "assistant" || message.phase !== "final_answer") return false;
+  if (message.running || message.deferred || message.tools?.length) return false;
+  return (message.content || []).every(
+    (item) =>
+      item.kind === "turn_usage" ||
+      item.kind === "memory_citation" ||
+      (item.kind === "text" && !item.text?.trim()),
+  );
+}
+
 export function visibleTimelineMessages(messages, leadingTurnUsers) {
   if (!leadingTurnUsers?.length) return messages;
   const loaded = new Set(messages.map((message) => message.message_index));
@@ -103,7 +114,10 @@ export function activeToolGroupTarget(
   activityPhase = "tool",
 ) {
   if (!activeTurnId || activityPhase !== "tool") return null;
-  const assistants = (messages || []).filter(
+  const boundary = (messages || []).findLastIndex(
+    (message) => message.turn_id === activeTurnId && message.role === "user",
+  );
+  const assistants = (messages || []).slice(boundary + 1).filter(
     (message) => message.turn_id === activeTurnId && message.role === "assistant",
   );
   const matched = activeToolCallId

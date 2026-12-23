@@ -1,6 +1,6 @@
 import { createAuthenticationGate } from "./auth-gate.js";
 import { createEventSequenceTracker } from "./event-sequence.js";
-import { sendFileUpload } from "./file-upload.js";
+import { uploadInChunks } from "./file-upload.js";
 import { monitoredJson, monitoredText, trafficMonitor } from "./traffic-monitor.js";
 
 export const $ = (id) => document.getElementById(id);
@@ -28,14 +28,25 @@ function schedulePerformanceFlush() {
     void flushPerformance();
   }, 15_000);
 }
+// A retry of this File uses the original transaction, including after an
+// ambiguous transport failure. File objects can be collected with the draft.
+const fileUploadIds = new WeakMap();
 export async function uploadComposerFile(file, onProgress = () => {}) {
   if (demoMode) return { id: crypto.randomUUID(), name: file.name, size: file.size };
   await authenticate();
-  const encodedName = btoa(String.fromCharCode(...new TextEncoder().encode(file.name)));
+  const previous = fileUploadIds.get(file);
+  const id = previous || Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    (byte) => byte.toString(16).padStart(2, "0")).join("");
+  fileUploadIds.set(file, id);
   try {
-    return await sendFileUpload(file, encodedName, onProgress, undefined, (bytes, status) =>
-      trafficMonitor.record("attachment-upload", bytes, status),
-    );
+    return await uploadInChunks(file, {
+      id, resume: Boolean(previous), onProgress,
+      request: async (url, options, timeout) => {
+        const response = await fetchWithTimeout(url, options, timeout);
+        trafficMonitor.record("attachment-upload", Number(response.headers.get("Content-Length")) || 0, response.status);
+        return response;
+      },
+    });
   } catch (error) {
     if (error.status === 401) {
       const expired = new Error("authentication expired; reload the page to sign in again");
@@ -49,12 +60,17 @@ async function fetchWithTimeout(url, options, timeoutMs) {
   if (!timeoutMs) return fetch(url, options);
   const controller = new AbortController(),
     timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const signal = options.signal;
+  const cancel = () => controller.abort();
+  if (signal?.aborted) cancel();
+  else signal?.addEventListener("abort", cancel, { once: true });
   try {
     return await fetch(url, { ...options, signal: controller.signal });
   } catch (error) {
-    if (controller.signal.aborted) throw new Error(`request timed out after ${timeoutMs} ms`);
+    if (!signal?.aborted && controller.signal.aborted) throw new Error(`request timed out after ${timeoutMs} ms`);
     throw error;
   } finally {
+    signal?.removeEventListener("abort", cancel);
     window.clearTimeout(timer);
   }
 }
@@ -102,11 +118,12 @@ export async function createFileDownloadTicket(threadId, path) {
   return monitoredJson(response, "file-ticket");
 }
 
-export async function requestFilePreview(threadId, path, toolReference = null) {
+export async function requestFilePreview(threadId, path, toolReference = null, signal) {
   await authenticate();
   const response = await fetchWithTimeout(
     "/api/file-preview",
     {
+      signal,
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
@@ -134,9 +151,9 @@ async function sendCommand(request) {
     const client = await demoClient;
     return client.demoCommand(request);
   }
-  const timeoutMs = ["send", "steer", "temporary_turn_start"].includes(request.command)
+  const timeoutMs = ["send", "steer", "temporary_turn_start", "messages"].includes(request.command)
       ? 30_000
-      : ["pending_messages", "thread_activity", "thread_watch"].includes(request.command)
+      : ["pending_messages", "thread_activity", "thread_watch", "thread_fork_start", "thread_fork_status"].includes(request.command)
         ? 15_000
         : 0,
     controller = timeoutMs ? new AbortController() : null,
@@ -156,7 +173,9 @@ async function sendCommand(request) {
     }
     return await monitoredJson(response, request.command || "command");
   } catch (error) {
-    if (controller?.signal.aborted) throw new Error(`request timed out after ${timeoutMs} ms`);
+    if (controller?.signal.aborted)
+      throw Object.assign(new Error(`request timed out after ${timeoutMs} ms`), { transport: true });
+    if (error instanceof TypeError || error instanceof SyntaxError) error.transport = true;
     throw error;
   } finally {
     if (timer !== null) window.clearTimeout(timer);
@@ -254,6 +273,11 @@ export async function run(action) {
 
 export function timeText(milliseconds, locale) {
   return milliseconds ? new Date(milliseconds).toLocaleString(locale) : "";
+}
+
+export function watchPending(threadId) {
+  if (eventSocket?.readyState === WebSocket.OPEN)
+    eventSocket.send(JSON.stringify({ type: "watch_pending", thread_id: threadId }));
 }
 
 function emitEvent(event) {

@@ -1,3 +1,41 @@
+function markdownTables(source, options) {
+  const tables = new Map();
+  if (!options.tableParser || !source.includes("|")) return tables;
+  const tokens = options.tableParser.parse(source, {});
+  for (let index = 0; index < tokens.length; index++) {
+    if (tokens[index].type !== "table_open") continue;
+    const start = tokens[index].map?.[0];
+    const end = tokens[index].map?.[1];
+    if (start == null || end == null) continue;
+    const table = document.createElement("table");
+    let section = table;
+    let row = null;
+    let cell = null;
+    while (++index < tokens.length && tokens[index].type !== "table_close") {
+      const token = tokens[index];
+      if (token.type === "thead_open" || token.type === "tbody_open") {
+        section = document.createElement(token.type === "thead_open" ? "thead" : "tbody");
+        table.appendChild(section);
+      } else if (token.type === "tr_open") {
+        row = document.createElement("tr");
+        section.appendChild(row);
+      } else if (token.type === "th_open" || token.type === "td_open") {
+        cell = document.createElement(token.type === "th_open" ? "th" : "td");
+        const align = token.attrGet("style")?.match(/^text-align:(left|center|right)$/)?.[1];
+        if (align) cell.style.textAlign = align;
+        row.appendChild(cell);
+      } else if (token.type === "inline" && cell) {
+        appendInline(cell, token.content, options);
+      }
+    }
+    const scroller = document.createElement("div");
+    scroller.className = "markdown-table-scroll";
+    scroller.appendChild(table);
+    tables.set(start, { end, table: scroller });
+  }
+  return tables;
+}
+
 function appendPlain(parent, text) {
   text.split("\n").forEach((part, index) => {
     if (index) parent.appendChild(document.createElement("br"));
@@ -55,6 +93,31 @@ export function localFileReference(raw) {
 
 export const localFilePath = (raw) => localFileReference(raw)?.path || null;
 
+export function relativeLocalFileReference(raw, baseDirectory) {
+  if (
+    typeof raw !== "string" ||
+    typeof baseDirectory !== "string" ||
+    !baseDirectory.startsWith("/")
+  )
+    return null;
+  let target = raw.trim();
+  if (target.startsWith("<") && target.endsWith(">")) target = target.slice(1, -1).trim();
+  if (
+    !target ||
+    target.startsWith("/") ||
+    target.startsWith("#") ||
+    /^[a-z][a-z\d+.-]*:/i.test(target)
+  )
+    return null;
+  try {
+    const url = new URL(target, `file://${baseDirectory.replace(/\/+$/, "")}/`);
+    if (url.protocol !== "file:" || url.host || url.search) return null;
+    return localFileReference(`${decodeURIComponent(url.pathname)}${url.hash}`);
+  } catch {
+    return null;
+  }
+}
+
 export function isLocalImagePath(path) {
   return (
     typeof path === "string" &&
@@ -72,14 +135,18 @@ function appendLocalImagePreview(parent, label, fileReference, options) {
 
 function appendLink(parent, label, target, options) {
   const link = document.createElement("a"),
-    fileReference = localFileReference(target);
+    fileReference =
+      localFileReference(target) || relativeLocalFileReference(target, options.baseDirectory);
   link.textContent = label;
   if (fileReference && options.requestLocalFilePreview) {
     link.className = "local-file-link";
     link.role = "button";
     link.tabIndex = 0;
+    let errorNote = null;
     const openPreview = async () => {
       if (link.getAttribute("aria-busy") === "true") return;
+      errorNote?.remove();
+      errorNote = null;
       link.setAttribute("aria-busy", "true");
       try {
         await options.requestLocalFilePreview(fileReference.path, {
@@ -87,6 +154,11 @@ function appendLink(parent, label, target, options) {
           column: fileReference.column,
         });
       } catch (error) {
+        errorNote = document.createElement("span");
+        errorNote.className = "local-file-error";
+        errorNote.setAttribute("role", "alert");
+        errorNote.textContent = error.message || String(error);
+        link.insertAdjacentElement("afterend", errorNote);
         options.onError?.(error);
       } finally {
         link.removeAttribute("aria-busy");
@@ -118,14 +190,20 @@ function appendLink(parent, label, target, options) {
 }
 
 function appendImage(parent, label, target, options) {
-  const fileReference = localFileReference(target);
+  const fileReference =
+    localFileReference(target) || relativeLocalFileReference(target, options.baseDirectory);
   if (appendLocalImagePreview(parent, label, fileReference, options)) return;
   appendLink(parent, label || target, target, options);
 }
 
+export function inlineLinkParts(token) {
+  const parts = token.match(/^(!?)\[([^\]\n]*)\]\([ \t]*(<[^>\n]+>|[^\s)]+)[ \t]*\)$/);
+  return parts ? { image: Boolean(parts[1]), label: parts[2], target: parts[3] } : null;
+}
+
 function appendInline(parent, text, options) {
   const pattern =
-    /(`[^`\n]+`|\*\*[^*\n]+\*\*|!?\[[^\]\n]*\]\((?:<[^>\n]+>|[^\s)]+)\)|https?:\/\/[^\s<>()]+)/g;
+    /(`[^`\n]+`|\*\*[^*\n]+\*\*|!?\[[^\]\n]*\]\([ \t]*(?:<[^>\n]+>|[^\s)]+)[ \t]*\)|https?:\/\/[^\s<>()]+)/g;
   let offset = 0;
   for (const match of text.matchAll(pattern)) {
     appendPlain(parent, text.slice(offset, match.index));
@@ -136,14 +214,13 @@ function appendInline(parent, text, options) {
       parent.appendChild(code);
     } else if (token.startsWith("**")) {
       const strong = document.createElement("strong");
-      strong.textContent = token.slice(2, -2);
+      appendInline(strong, token.slice(2, -2), options);
       parent.appendChild(strong);
-    } else if (token.startsWith("![")) {
-      const parts = token.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
-      appendImage(parent, parts[1], parts[2], options);
-    } else if (token.startsWith("[")) {
-      const parts = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
-      appendLink(parent, parts[1], parts[2], options);
+    } else if (token.startsWith("![") || token.startsWith("[")) {
+      const parts = inlineLinkParts(token);
+      if (!parts) appendPlain(parent, token);
+      else if (parts.image) appendImage(parent, parts.label, parts.target, options);
+      else appendLink(parent, parts.label, parts.target, options);
     } else appendLink(parent, token, token, options);
     offset = match.index + token.length;
   }
@@ -156,11 +233,18 @@ export function markdownNode(source, options = {}) {
   const lines = String(source || "")
     .replace(/\r\n?/g, "\n")
     .split("\n");
+  const tables = markdownTables(lines.join("\n"), options);
   let index = 0;
   const blockStart = (line) =>
     /^\s*```|^#{1,6}\s+|^\s*(?:[-*+] |\d+[.)] )|^\s*>\s?|^\s*([-*_])(?:\s*\1){2,}\s*$/.test(line);
 
   while (index < lines.length) {
+    const parsedTable = tables.get(index);
+    if (parsedTable) {
+      root.appendChild(parsedTable.table);
+      index = parsedTable.end;
+      continue;
+    }
     const line = lines[index];
     if (!line.trim()) {
       index += 1;
@@ -223,7 +307,7 @@ export function markdownNode(source, options = {}) {
     const parts = [line];
     for (
       index += 1;
-      index < lines.length && lines[index].trim() && !blockStart(lines[index]);
+      index < lines.length && lines[index].trim() && !blockStart(lines[index]) && !tables.has(index);
       index += 1
     ) {
       parts.push(lines[index]);

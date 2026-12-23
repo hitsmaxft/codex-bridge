@@ -39,3 +39,14 @@ export function activeActivityOverlay(turnId, phase = "model", tool = null) {
 export function completedActivityOverlay() {
   return activeActivityOverlay(null, null, null);
 }
+
+// A steer can start a new model step without starting a new protocol turn.
+export function endsToolPhase(state, method, params, completedToolId) {
+  if (!state.activeTurnId || params.turnId !== state.activeTurnId || state.activityPhase !== "tool")
+    return false;
+  if (method === "item/completed")
+    return params.item?.type === "userMessage" ||
+      Boolean(completedToolId && completedToolId === state.activeToolCallId);
+  return method === "item/started" && params.item?.delivery !== "async" &&
+    ["reasoning", "agentMessage"].includes(params.item?.type);
+}

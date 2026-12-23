@@ -6,9 +6,11 @@ license.workspace = true
 
 [features]
 default = []
-whisper = ["dep:reqwest", "dep:zhhz"]
+whisper = ["dep:zhhz"]
+whiskey = ["whisper"]
 
 [dependencies]
+zstd = { version = "0.13", default-features = false }
 anyhow.workspace = true
 axum.workspace = true
 axum-server.workspace = true
@@ -17,14 +19,17 @@ clap.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 infer.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 libc.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
-reqwest = { workspace = true, optional = true }
+reqwest.workspace = true
 zhhz = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+teloxide = { version = "0.17", default-features = false, features = ["rustls"] }
 tokio.workspace = true
+time = { version = "0.3", features = ["parsing"] }
 tungstenite.workspace = true
 toml.workspace = true
 webauthn-rs.workspace = true
